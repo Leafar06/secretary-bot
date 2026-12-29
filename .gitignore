@@ -1,0 +1,15 @@
+.venv/
+node_modules/
+dist/
+__pycache__/
+*.db*
+*.key
+.env
+.env.*
+*.zip
+*.pem
+*.sqlite*
+data/
+*.py[cod]
+*.log
+.local/

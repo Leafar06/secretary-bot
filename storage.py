@@ -1,0 +1,163 @@
+from datetime import date, datetime
+from typing import Literal
+from pathlib import Path
+import sqlite3
+import json
+import time
+
+from cryptography.fernet import Fernet
+from pydantic import BaseModel, ConfigDict, Field
+from auth import OwnerAccess
+
+DEFAULT_PROMPT = "Ты мой персональный секретарь. Отвечай по-русски, кратко и по делу. Помогай мне планировать день и формулировать мысли."
+SECRETARY_PROMPT = ("Отвечай собеседнику от моего имени, от первого лица. Пиши кратко и доброжелательно. "
+                    "Не выдумывай факты и не давай обещаний. Если не хватает информации, задай уточняющий вопрос.")
+PROMPT_FIELDS = {"prompt", "owner_prompt", "secretary_prompt"}
+
+
+class Settings(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+    name: str = Field("Секретарь", min_length=1, max_length=36)
+    prompt: str = Field(DEFAULT_PROMPT, min_length=1, max_length=8000)
+    owner_prompt: str = Field(DEFAULT_PROMPT, min_length=1, max_length=8000)
+    secretary_prompt: str = Field(SECRETARY_PROMPT, min_length=1, max_length=8000)
+    welcome: str = Field("Привет! Я твой личный секретарь. Чем могу помочь?", min_length=1, max_length=500)
+    model: str = Field("openrouter/free", pattern=r"^[\w./:@+-]+$", max_length=200)
+    temperature: float = Field(0.7, ge=0, le=2)
+    max_tokens: int = Field(1024, ge=64, le=8192)
+    context: int = Field(10, ge=0, le=40)
+    limit: float = Field(1, ge=0, le=10000)
+    owner: str = Field("", pattern=r"^([1-9]\d{0,15})?$")
+    owner_username: str = ""
+    token: str = Field("", max_length=200)
+    key: str = Field("", max_length=512)
+    username: str = ""
+    provider: Literal["openrouter", "openai", "anthropic", "gemini", "deepseek", "groq", "mistral", "custom"] = "openrouter"
+    base_url: str = Field("", max_length=512)
+    protocol: Literal["chat", "messages", "responses"] = "chat"
+    daily_requests: int = Field(0, ge=0, le=1000000)
+
+    def instruction_for(self, channel):
+        if channel.startswith("business:"):
+            return self.secretary_prompt
+        prompt = self.owner_prompt if channel == f"private:{self.owner}" else self.prompt
+        return f"Твоё имя — {self.name}.\n{prompt}"
+
+
+class Store:
+    def __init__(self, folder: Path):
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        key = folder / "master.key"
+        if not key.exists():
+            with key.open("xb") as f:
+                f.write(Fernet.generate_key())
+        self.cipher = Fernet(key.read_bytes())
+        self.db = sqlite3.connect(folder / "bot.db")
+        self.db.row_factory = sqlite3.Row
+        self.access = OwnerAccess(self.db, self.cipher)
+        self.context_version = 0
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS context_cache (
+                channel TEXT, anchor INTEGER, data BLOB, PRIMARY KEY(channel, anchor)
+            );
+            CREATE TABLE IF NOT EXISTS context_resets (
+                channel TEXT PRIMARY KEY, cleared_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, data BLOB);
+            CREATE TABLE IF NOT EXISTS runtime (id INTEGER PRIMARY KEY, enabled INTEGER);
+            CREATE TABLE IF NOT EXISTS usage (created TEXT, tokens INTEGER, cost REAL, model TEXT);
+            CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, created TEXT, label TEXT, kind TEXT);
+        """)
+        row = self.db.execute("SELECT data FROM settings WHERE id=1").fetchone()
+        raw = json.loads(self.cipher.decrypt(row[0])) if row else {}
+        # Older installations stored a separate provider activation flag.
+        raw.pop("live", None)
+        # Preserve the old instruction independently for each existing conversation type.
+        if "prompt" in raw:
+            raw.setdefault("owner_prompt", raw["prompt"])
+            raw.setdefault("secretary_prompt", raw["prompt"])
+        self.settings = Settings.model_validate(raw)
+        if "provider" not in [r[1] for r in self.db.execute("PRAGMA table_info(usage)")]:
+            self.db.execute("ALTER TABLE usage ADD COLUMN provider TEXT DEFAULT 'openrouter'")
+
+    def save(self, settings, *, keep_session=None):
+        data = self.cipher.encrypt(settings.model_dump_json().encode())
+        with self.db:
+            self.db.execute("REPLACE INTO settings VALUES (1,?)", (data,))
+            if self.settings.owner and self.settings.owner != settings.owner:
+                self.db.execute("DELETE FROM login_code")
+                if not settings.owner and keep_session:
+                    self.db.execute("DELETE FROM sessions WHERE digest<>?",(self.access.digest(keep_session),))
+                else:
+                    self.db.execute("DELETE FROM sessions")
+                    self.db.execute("REPLACE INTO administrator VALUES (1,NULL)")
+                    self.db.execute("DELETE FROM failed_logins")
+            if not settings.token:
+                self.db.execute("DELETE FROM runtime")
+            fields = ("provider", "base_url", "protocol", "token", "owner")
+            if (any(getattr(settings, k) != getattr(self.settings, k) for k in fields)
+                    or not settings.key or not settings.context):
+                self.db.execute("DELETE FROM context_cache")
+        self.settings = settings
+
+    def running(self):
+        return bool(self.db.execute("SELECT 1 FROM runtime WHERE id=1 AND enabled=1").fetchone())
+
+    def set_running(self, enabled):
+        with self.db:
+            self.db.execute("REPLACE INTO runtime VALUES(1,?)", (int(enabled),))
+
+    def context(self, channel, anchor):
+        if anchor is None or not self.settings.context:
+            return []
+        row = self.db.execute("SELECT data FROM context_cache WHERE channel=? AND anchor=?",
+                              (channel, anchor)).fetchone()
+        return json.loads(self.cipher.decrypt(row[0]))[-self.settings.context:] if row else []
+
+    def remember(self, channel, anchor, pairs):
+        if not pairs or not self.settings.context:
+            return
+        data = self.cipher.encrypt(json.dumps(pairs[-self.settings.context:], ensure_ascii=False).encode())
+        with self.db:
+            self.db.execute("REPLACE INTO context_cache VALUES(?,?,?)", (channel, anchor, data))
+            # Private chats have one rolling snapshot. Group replies are immutable branches.
+            if anchor:
+                self.db.execute("""DELETE FROM context_cache WHERE anchor<>0 AND rowid <= (
+                    SELECT rowid FROM context_cache WHERE anchor<>0 ORDER BY rowid DESC LIMIT 1 OFFSET 1000
+                )""")
+
+    def allow_quote(self, channel, sent_at):
+        # Telegram includes the original text even after we discard a branch.
+        cutoff = self.db.execute(
+            "SELECT max(cleared_at) FROM context_resets WHERE channel IN ('*',?)",
+            (channel,)).fetchone()[0]
+        return cutoff is None or sent_at > cutoff
+
+    def forget(self, channel=None):
+        with self.db:
+            if channel is None:
+                self.db.execute("DELETE FROM context_cache")
+                self.db.execute("DELETE FROM context_resets")
+            else:
+                self.db.execute("DELETE FROM context_cache WHERE channel=?", (channel,))
+            if channel is None or channel.startswith("group:"):
+                self.db.execute("REPLACE INTO context_resets VALUES (?,?)",
+                                (channel or "*", int(time.time())))
+        self.context_version += 1
+
+    def event(self, label, kind="info"):
+        with self.db:
+            self.db.execute("INSERT INTO events(created,label,kind) VALUES(?,?,?)",
+                            (datetime.now().isoformat(), label, kind))
+            self.db.execute("DELETE FROM events WHERE id <= (SELECT max(id)-100 FROM events)")
+
+    def record(self, cfg, tokens, cost):
+        with self.db:
+            self.db.execute("INSERT INTO usage(created,tokens,cost,model,provider) VALUES(?,?,?,?,?)",
+                            (datetime.now().isoformat(), tokens, cost, cfg.model, cfg.provider))
+
+    def today(self):
+        return self.db.execute("""SELECT count(*) AS requests,
+            coalesce(sum(CASE WHEN provider='openrouter' THEN cost ELSE 0 END),0) AS cost,
+            count(CASE WHEN provider='openrouter' AND cost IS NULL THEN 1 END) AS unknown
+            FROM usage WHERE created>=? AND provider IS NOT NULL""", (date.today().isoformat(),)).fetchone()

@@ -1,0 +1,31 @@
+name: secretary-bot
+services:
+  secretary:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      TZ: ${SECRETARY_TZ:-Europe/Samara}
+      SECRETARY_PUBLIC_ORIGIN: ${SECRETARY_PUBLIC_ORIGIN:-}
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/health', timeout=3).close()"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+      start_interval: 2s
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "3"
+volumes:
+  data:
