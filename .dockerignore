@@ -21,4 +21,5 @@
 **/.env*
 
 !providers.py
+!presets.py
 !auth.py

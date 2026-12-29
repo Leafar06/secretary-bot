@@ -43,6 +43,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         for method,path in [("get","state"),("post","settings/ai"),("post","settings/persona"),
                             ("post","settings/telegram"),("post","models"),("post","telegram/stop"),
                             ("post","telegram/groups?action=enable"),("post","telegram/secretary?action=enable"),
+                            ("get","presets"),("post","presets"),("post","presets/u1/remove"),("post","presets/u1/edit"),
                             ("post","password"),("post","context/clear")]:
             response = await self.client.request(method,path)
             self.assertEqual(response.status_code,401,path)
@@ -522,6 +523,100 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.app.state.bot.store.settings.owner, "123")
         self.assertFalse(self.messages)
         await self.post("telegram/stop")
+
+    async def test_template_catalog_and_drafts(self):
+        self.linked_owner()
+        bot = self.app.state.bot
+        catalog = (await self.client.get("presets")).json()
+        self.assertEqual(catalog, [])
+        await self.telegram("/presets")
+        self.assertIn("пока нет шаблонов",self.messages[-1]["text"])
+        await self.telegram("/preset_s1")
+        self.assertIsNone(bot.prompt_draft)
+        for field in ("owner_prompt","secretary_prompt","prompt"):
+            catalog.append(await self.post("presets",field=field,name="Мой стиль",text="Стиль "+field))
+        await self.telegram("/presets")
+        menu = self.messages[-1]["text"]
+        for item in catalog:
+            command = "/preset_" + item["id"]
+            self.assertIn(command,menu)
+            before = bot.store.settings.model_dump()
+            await self.telegram(command)
+            self.assertIn(item["text"],self.messages[-1]["text"])
+            self.assertEqual(bot.store.settings.model_dump(),before)
+            await self.telegram("/save")
+            self.assertEqual(bot.store.settings.model_dump(),before | {item["field"]:item["text"]})
+        await self.telegram("/preset_"+catalog[0]["id"])
+        await self.post("settings/persona",owner_prompt="Текст из панели")
+        await self.telegram("/save")
+        self.assertIn("не сохранён", self.messages[-1]["text"])
+        await self.telegram("/cancel")
+        self.assertEqual(bot.store.settings.owner_prompt,"Текст из панели")
+        self.assertFalse(self.calls)
+
+    async def test_template_persistence_and_removal(self):
+        self.linked_owner()
+        bot = self.app.state.bot
+        before = bot.store.settings
+        saved = await self.post("presets",field="owner_prompt",name="Выходные",text="В субботу отдыхай")
+        self.assertEqual(before,bot.store.settings)
+        await self.telegram("/presets")
+        self.assertIn("Выходные",self.messages[-1]["text"])
+        await self.telegram("/preset_"+saved["id"])
+        await self.telegram("/append В воскресенье тоже")
+        await self.telegram("/keep Отпуск")
+        self.assertEqual(before,bot.store.settings)
+        await self.telegram("/cancel")
+        catalog = (await self.client.get("presets")).json()
+        self.assertEqual(catalog[-1]["text"],"В субботу отдыхай\nВ воскресенье тоже")
+        self.assertEqual(catalog[-1]["field"],"owner_prompt")
+        app = create_app(Path(self.temp.name),httpx.MockTransport(self.provider))
+        async with app.router.lifespan_context(app):
+            self.assertEqual(list(app.state.bot.presets.items()),catalog)
+        self.assertNotIn("В субботу отдыхай".encode(),(Path(self.temp.name)/"bot.db").read_bytes())
+        await self.telegram("/preset_"+saved["id"])
+        await self.telegram("/save")
+        await self.post("presets/"+saved["id"]+"/remove")
+        self.assertEqual(bot.store.settings.owner_prompt,saved["text"])
+        await self.telegram("/preset_"+saved["id"])
+        self.assertIn("не найден",self.messages[-1]["text"])
+        self.assertIsNone(bot.prompt_draft)
+
+    async def test_template_edit_and_empty_library(self):
+        self.linked_owner()
+        before = self.app.state.bot.store.settings
+        template = await self.post("presets",field="prompt",name="Мой стиль",text="Кратко")
+        path = "presets/"+template["id"]
+        other = await self.post("presets",field="prompt",name="Другой",text="Иначе")
+        updated = await self.post(path+"/edit",field="prompt",name="Новый стиль",text="Подробно")
+        self.assertEqual(updated["id"],template["id"])
+        for change in [{"field":"owner_prompt"},{"name":"Другой"},{"text":" "}]:
+            data = {"field":"prompt","name":"Первый","text":"Текст"} | change
+            self.assertIn((await self.client.post(path+"/edit",json=data)).status_code,[400,422])
+        self.assertEqual((await self.client.get("presets")).json(),[updated,other])
+        await self.telegram("/preset_"+template["id"])
+        self.assertIn("Подробно",self.messages[-1]["text"])
+        await self.telegram("/cancel")
+        await self.post(path+"/remove")
+        await self.post("presets/"+other["id"]+"/remove")
+        self.assertEqual((await self.client.get("presets")).json(),[])
+        self.assertEqual(self.app.state.bot.store.settings,before)
+
+    async def test_template_access_and_validation(self):
+        self.linked_owner()
+        for cmd in ("/presets", "/preset_s1", "/preset m1", "/keep тест"):
+            await self.telegram(cmd,user=222)
+            await self.group(cmd)
+            await self.app.state.bot.business_message(self.incoming(cmd))
+        self.assertFalse(self.messages or self.requests)
+        self.assertIsNone(self.app.state.bot.prompt_draft)
+        body = {"field":"prompt","name":"Общий","text":"Один"}
+        await self.post("presets",**body)
+        for change in [{"field":"token"},{"name":" общий "},{"name":" "},{"name":"Смена\n/keep"},
+                       {"name":"д"*49},{"text":" "},{"text":"a"*8001},{"custom":False}]:
+            self.assertIn((await self.client.post("presets",json=body|change)).status_code,[400,422])
+        self.assertEqual((await self.client.post("presets/s1/remove",json={})).status_code,400)
+        await self.post("presets",**(body|{"field":"owner_prompt"}))
 
     async def test_public_prompt(self):
         self.linked_owner()

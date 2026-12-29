@@ -8,6 +8,8 @@ import time
 import re
 
 from providers import Problem, call, complete
+from presets import Presets, Template
+from pydantic import ValidationError
 
 from storage import Settings, Store
 
@@ -17,7 +19,7 @@ PROMPT_TARGETS = {
     "/prompt_secretary": ("secretary_prompt", "Ответы от моего имени"),
     "/prompt": ("prompt", "Другие пользователи и группы"),
 }
-PROMPT_COMMANDS = set(PROMPT_TARGETS) | {"/append", "/save", "/cancel"}
+PROMPT_COMMANDS = set(PROMPT_TARGETS) | {"/append", "/save", "/cancel", "/presets", "/preset", "/keep"}
 UPDATES = ["message", "business_connection", "business_message"]
 
 
@@ -48,6 +50,7 @@ class Pairing:
 class Bot:
     def __init__(self, store: Store, client):
         self.store = store
+        self.presets = Presets(store)
         self.client = client
         self.ai_error = ""
         self.can_join = None
@@ -176,10 +179,34 @@ class Bot:
             self.store.record(cfg, tokens, cost)
             return answer, prev + [[text, answer]]
 
+    def preset_menu(self):
+        items = list(self.presets.items())
+        if not items:
+            return ("У вас пока нет шаблонов. Отправьте команду и текст промпта в одном сообщении.\n\n"
+                    "/prompt_secretary — ответы от моего имени\n/prompt_me — личный чат со мной\n"
+                    "/prompt — другие пользователи и группы\n\n"
+                    "Затем отправьте /keep название, чтобы сохранить шаблон. Для применения отправьте /save.")
+        lines = ["Мои шаблоны\nНажмите команду рядом с названием, чтобы вставить текст в черновик. Для применения отправьте /save."]
+        if self.prompt_draft:
+            lines.append("Выбор шаблона заменит текущий черновик. Для сохранения копии отправьте /keep название.")
+        for field, label in PROMPT_TARGETS.values():
+            entries = [f"/preset_{item['id']} — {item['name']}" for item in items if item["field"] == field]
+            if entries:
+                lines.extend([f"\n{label}", *entries])
+        return "\n".join(lines)
+
     async def edit_prompt(self, command, argument):
         # Only explicit commands participate, so a normal message is never a prompt edit.
         async with self.lock:
             cfg = self.store.settings
+            if command == "/presets":
+                return self.preset_menu()
+            if command == "/preset":
+                item = next((i for i in self.presets.items() if i["id"] == argument), None)
+                if not item:
+                    return "Шаблон не найден. Откройте /presets."
+                command = next(c for c, (field, _) in PROMPT_TARGETS.items() if field == item["field"])
+                argument = item["text"]
             if command == "/cancel":
                 self.prompt_draft = None
                 return "Изменения отменены. Системный промпт остался прежним."
@@ -190,7 +217,8 @@ class Bot:
                 if not argument:
                     return (
                         f"{label}\n\n{original}\n\nДля замены отправьте {target} и новый текст одним сообщением. "
-                        "Добавьте строки через /append текст. Сохраните через /save или отмените через /cancel."
+                        "Мои шаблоны — /presets. Добавьте строки через /append текст. "
+                        "Сохраните через /save или отмените через /cancel."
                     )
                 draft = argument
             else:
@@ -198,6 +226,15 @@ class Bot:
                     return "Черновика нет. Отправьте /prompt_me, /prompt_secretary или /prompt вместе с новым текстом."
                 target, original, draft = self.prompt_draft
                 field, label = PROMPT_TARGETS[target]
+                if command == "/keep":
+                    try:
+                        saved = self.presets.save(Template(field=field, name=argument, text=draft))
+                    except ValidationError:
+                        return "Отправьте /keep и название шаблона от 1 до 48 символов в одну строку без знака /."
+                    except Problem as exc:
+                        return str(exc)
+                    return (f"Шаблон «{saved['name']}» добавлен в «{label}». Для применения отправьте /save. "
+                            f"Чтобы использовать его позже, нажмите /preset_{saved['id']}.")
                 if command == "/save":
                     if argument:
                         return "Для подтверждения отправьте /save без дополнительного текста."
@@ -216,7 +253,8 @@ class Bot:
                 return "Лимит — 8000 символов. Черновик не изменён."
             self.prompt_draft = (target, original, draft)
             return (f"Черновик «{label}» ({len(draft)}/8000)\n\n{draft}\n\n"
-                    "/save — сохранить\n/append текст — продолжить с новой строки\n/cancel — отменить")
+                    "/save — применить\n/keep название — сохранить как шаблон\n"
+                    "/append текст — продолжить с новой строки\n/cancel — отменить")
 
     async def handle(self, message):
         if message.get("business_connection_id"):
@@ -263,6 +301,8 @@ class Bot:
         if target and target != cfg.username.lower():
             return
         argument = parts[1] if len(parts) > 1 else ""
+        if command.startswith("/preset_") and not argument:
+            command, argument = "/preset", command.removeprefix("/preset_")
         if command in {"/login", "/logout"}:
             if not admin or argument or message.get("forward_origin") or message.get("via_bot"):
                 return
@@ -311,6 +351,7 @@ class Bot:
             answer = cfg.welcome if cfg.key else UNAVAILABLE
             if admin:
                 answer += ("\n\n/login — вход в панель\n/logout — выйти на всех устройствах"
+                           "\n/presets — шаблоны промптов"
                            "\n/prompt_me — личный чат со мной"
                            "\n/prompt_secretary — ответы от моего имени"
                            "\n/prompt — другие пользователи и группы")

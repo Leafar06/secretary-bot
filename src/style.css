@@ -313,18 +313,100 @@ textarea {
 textarea {
   line-height: 1.5;
 }
-.prompt-field label {
+.prompt-field .row {
   margin-top: 21px;
+}
+.prompt-field label {
+  margin-top: 0;
   font-size: 16px;
   font-weight: 550;
 }
 .prompt-info {
   display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   justify-content: space-between;
   font-size: 13px;
 }
 .prompt-info code {
   color: var(--accent);
+}
+.presets {
+  width: min(560px, 94vw);
+  max-height: 92dvh;
+  padding: clamp(17px, 4vw, 27px);
+  color: inherit;
+  background: var(--panel);
+  border: 1px solid #403b52;
+  border-radius: 18px;
+  box-shadow: 0 24px 80px #0009;
+}
+.presets::backdrop {
+  background: #080910bb;
+}
+.presets .dismiss {
+  padding: 8px;
+  margin-left: auto;
+  color: var(--muted);
+}
+.presets > p:first-of-type {
+  margin-top: 4px;
+}
+.template-text-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 17px;
+}
+.template-text-heading label {
+  margin: 0;
+}
+.template-text-heading button {
+  font-size: 13px;
+}
+.template-list {
+  overflow-y: auto;
+  max-height: 52dvh;
+  margin-top: 16px;
+}
+.template-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--edge);
+  padding: 6px 0;
+}
+.template-insert {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  justify-content: space-between;
+  padding: 10px 6px;
+  border-radius: 10px;
+}
+.template-insert span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.template-insert small {
+  margin-top: 3px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.template-edit {
+  padding: 9px;
+  border-radius: 9px;
+}
+.template-insert:hover,
+.template-edit:hover {
+  background: #242530;
+}
+.presets .prompt-info span:first-child {
+  flex: 1;
+  min-width: 140px;
 }
 input:focus,
 textarea:focus,

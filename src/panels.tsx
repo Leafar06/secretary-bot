@@ -10,9 +10,11 @@ import {
   ChevronDown,
   Eraser,
   UserRoundCheck,
+  BookOpen,
 } from "lucide-react";
 import type { Tab } from "./main";
 import { api, State, Notify } from "./api";
+import { PresetDialog } from "./presets";
 
 const prompts = [
   [
@@ -57,6 +59,12 @@ export function Panels({ tab, state, notify, refresh }: Props) {
   const cfg = state.config;
   const [draft, set] = useState(cfg);
   const [edits, setEdits] = useState<PromptEdits>({});
+  const [library, openLibrary] = useState<{
+    key: PromptKey;
+    label: string;
+    text: string;
+    base: string;
+  }>();
   function hasConflict(key: PromptKey) {
     const edit = edits[key];
     return !!edit && edit.base !== cfg[key] && edit.text !== cfg[key];
@@ -714,7 +722,24 @@ export function Panels({ tab, state, notify, refresh }: Props) {
                 const text = edits[key]?.text ?? cfg[key];
                 return (
                   <div key={key} className="prompt-field">
-                    <label htmlFor={key}>{label}</label>
+                    <div className="row">
+                      <label htmlFor={key}>{label}</label>
+                      <button
+                        className="soft control"
+                        type="button"
+                        aria-haspopup="dialog"
+                        onClick={() =>
+                          openLibrary({
+                            key,
+                            label,
+                            text,
+                            base: edits[key]?.base ?? cfg[key],
+                          })
+                        }
+                      >
+                        <BookOpen /> Шаблоны
+                      </button>
+                    </div>
                     <small id={key + "-hint"}>{description}</small>
                     <textarea
                       id={key}
@@ -727,6 +752,14 @@ export function Panels({ tab, state, notify, refresh }: Props) {
                     />
                     <small className="prompt-info">
                       <code>{command}</code>
+                      {text !== cfg[key] && (
+                        <button
+                          type="button"
+                          onClick={() => updatePrompt(key, cfg[key])}
+                        >
+                          Вернуть сохранённый
+                        </button>
+                      )}
                       <span>{Array.from(text).length}/8000</span>
                     </small>
                     {hasConflict(key) && (
@@ -759,6 +792,11 @@ export function Panels({ tab, state, notify, refresh }: Props) {
                   <ChevronDown />
                 </summary>
                 <p>
+                  В личке откройте /presets и выберите шаблон. Примените его
+                  через /save или отмените через /cancel. Команда /keep название
+                  сохранит черновик как новый шаблон.
+                </p>
+                <p>
                   Отправьте боту в личку команду под нужным полем, чтобы увидеть
                   промпт. Для замены добавьте текст после команды, например
                   «/prompt_me Отвечай кратко». Дополните черновик через /append,
@@ -784,6 +822,21 @@ export function Panels({ tab, state, notify, refresh }: Props) {
           )}
         </fieldset>
       </form>
+      {library && (
+        <PresetDialog
+          field={library.key}
+          label={library.label}
+          text={library.text}
+          close={() => openLibrary(undefined)}
+          insert={(next) => {
+            updatePrompt(library.key, next, library.base);
+            openLibrary(undefined);
+            notify(
+              "Шаблон вставлен. Нажмите «Сохранить», чтобы применить промпт.",
+            );
+          }}
+        />
+      )}
       {ai && (
         <section className="card">
           <h2>

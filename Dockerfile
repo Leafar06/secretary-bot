@@ -14,7 +14,7 @@ COPY requirements.txt .
 RUN pip install --disable-pip-version-check --no-cache-dir -r requirements.txt
 RUN groupadd --gid 10001 secretary && useradd --uid 10001 --gid 10001 --no-create-home secretary \
     && install -d -m 700 -o 10001 -g 10001 /data/app
-COPY auth.py bot.py storage.py server.py providers.py ./
+COPY auth.py bot.py storage.py server.py providers.py presets.py ./
 USER 10001:10001
 
 FROM backend AS tests

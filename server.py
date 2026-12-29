@@ -17,6 +17,7 @@ from auth import SESSION_TTL, Throttled
 
 from storage import Store, Settings, PROMPT_FIELDS
 from bot import Bot
+from presets import Template
 from providers import Problem, configure, models
 
 ROOT = Path(__file__).resolve().parent
@@ -215,6 +216,23 @@ def create_app(folder=DATA, transport=None):
                     raise Problem("Введите API-ключ.")
                 bot.ai_error = ""
             bot.store.save(cfg, keep_session=request.state.token)
+        return {"ok": True}
+
+    @app.get("/api/presets")
+    async def presets():
+        return list(app.state.bot.presets.items())
+
+    @app.post("/api/presets")
+    async def add_preset(template: Template):
+        return app.state.bot.presets.save(template)
+
+    @app.post("/api/presets/{key}/edit")
+    async def edit_preset(key: str, template: Template):
+        return app.state.bot.presets.save(template, key)
+
+    @app.post("/api/presets/{key}/remove")
+    async def remove_preset(key: str):
+        app.state.bot.presets.remove(key)
         return {"ok": True}
 
     @app.post("/api/context/clear")
