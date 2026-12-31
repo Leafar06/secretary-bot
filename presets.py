@@ -9,7 +9,7 @@ from providers import Problem
 
 class Template(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    field: Literal["secretary_prompt", "owner_prompt", "prompt"]
+    field: Literal["secretary_prompt", "owner_prompt", "prompt", "admin_prompt"]
     name: str = Field(min_length=1, max_length=48)
     text: str = Field(min_length=1, max_length=8000)
 

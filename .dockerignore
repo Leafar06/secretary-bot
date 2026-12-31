@@ -13,6 +13,12 @@
 !public/logo.svg
 !requirements.txt
 !server.py
+!dashboard.py
+!docker_actions.py
+!docker_agent.py
+!administrator.py
+!alerts.py
+!monitor.py
 !bot.py
 !storage.py
 !test_app.py

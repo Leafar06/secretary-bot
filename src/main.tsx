@@ -2,6 +2,14 @@ import { useState, useEffect, useRef, FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Send,
+  LayoutDashboard,
+  Activity,
+  Boxes,
+  Bell,
+  ScrollText,
+  RefreshCw,
+  Menu,
+  X,
   BrainCircuit,
   SlidersHorizontal,
   Play,
@@ -12,24 +20,42 @@ import {
   LogOut,
   ArrowRight,
   ShieldCheck,
+  Bot,
   KeyRound,
 } from "lucide-react";
 import "@fontsource-variable/onest";
 import "./style.css";
+import "./dashboard.css";
+import { Dashboard, Journal } from "./dashboard";
+import { SystemMonitor, DockerMonitor } from "./monitor";
+import "./monitor.css";
 import { api, State, LoginRequired } from "./api";
 import { Panels } from "./panels";
+import { Alerts } from "./alerts";
 
 const tabs = {
+  overview: ["Обзор", LayoutDashboard],
+  monitor: ["Мониторинг", Activity],
+  docker: ["Docker", Boxes],
+  admin: ["Администратор", Bot],
+  alerts: ["Уведомления", Bell],
+  events: ["Журнал событий", ScrollText],
   telegram: ["Telegram", Send],
   ai: ["Нейросеть", BrainCircuit],
   persona: ["Поведение", SlidersHorizontal],
   access: ["Доступ", ShieldCheck],
 } as const;
+const groups = [
+  ["Платформа", ["overview", "events"]],
+  ["Сервер", ["monitor", "docker", "admin", "alerts"]],
+  ["Telegram-бот", ["telegram", "ai", "persona"]],
+  ["Система", ["access"]],
+] as const;
 export type Tab = keyof typeof tabs;
 const current = (): Tab =>
   Object.hasOwn(tabs, location.hash.slice(1))
     ? (location.hash.slice(1) as Tab)
-    : "telegram";
+    : "overview";
 function Login({ onLogin }: { onLogin: () => Promise<void> }) {
   const [byCode, mode] = useState(
     localStorage.getItem("signInMethod") === "code",
@@ -310,6 +336,9 @@ function Access({
   );
 }
 function App() {
+  const drawer = useRef<HTMLDialogElement>(null);
+  const [updated, updateTime] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
   const [tab, select] = useState(current);
   const [state, set] = useState<State>();
   const [locked, lock] = useState(false);
@@ -329,9 +358,16 @@ function App() {
   async function refresh() {
     const seq = ++serial.current;
     try {
-      const next = await api<State>("state");
+      const page = current();
+      const next = await api<State>(
+        "state" +
+          (["overview", "events", "monitor", "docker", "alerts"].includes(page)
+            ? "?view=" + page
+            : ""),
+      );
       if (seq === serial.current) {
         set(next);
+        updateTime(new Date().toLocaleTimeString("ru-RU"));
         lock(false);
         fail(false);
       }
@@ -348,13 +384,17 @@ function App() {
   useEffect(() => {
     const change = () => {
       select(current());
+      drawer.current?.close();
       window.scrollTo(0, 0);
     };
     window.addEventListener("hashchange", change);
-    refresh();
-    const t = setInterval(() => {
-      if (!locked) refresh();
-    }, 5000);
+    if (!locked) refresh();
+    const t = setInterval(
+      () => {
+        if (!locked && !document.hidden) refresh();
+      },
+      ["monitor", "docker", "overview"].includes(tab) ? 2000 : 5000,
+    );
     const focus = () => {
       if (!locked) refresh();
     };
@@ -364,7 +404,7 @@ function App() {
       window.removeEventListener("focus", focus);
       window.removeEventListener("hashchange", change);
     };
-  }, [locked]);
+  }, [locked, tab]);
   async function logout() {
     try {
       await api("logout", {});
@@ -378,13 +418,21 @@ function App() {
     set(undefined);
     lock(true);
   }
-  if (locked) return <Login onLogin={refresh} />;
+  if (locked)
+    return (
+      <Login
+        onLogin={async () => {
+          select(current());
+          await refresh();
+        }}
+      />
+    );
   if (!state)
     return (
       <main>
         <p>
           {offline
-            ? "Нет связи с сервером. Проверьте Docker и запустите start.cmd."
+            ? "Нет связи с сервером. Проверьте, что контейнер панели запущен."
             : "Загрузка…"}
         </p>
       </main>
@@ -402,109 +450,198 @@ function App() {
     }
   }
   const online = state?.status === "on" && !state.pairing && !offline;
-  return (
-    <main>
-      <header>
-        <img src="/logo.svg" width="36" alt="" />
+  const pageTitle = tab === "overview" ? "Обзор системы" : tabs[tab][0];
+  const status = offline
+    ? "Нет связи"
+    : state.pairing
+      ? "Привязка"
+      : online
+        ? "Запущен"
+        : state.status === "retry"
+          ? "Переподключение"
+          : state.hasToken
+            ? "Остановлен"
+            : "Не подключён";
+  const control = state.hasToken && !state.pairing && (
+    <button className="soft control" disabled={busy || offline} onClick={start}>
+      {busy ? (
+        <LoaderCircle className="spin" />
+      ) : running ? (
+        <Square />
+      ) : (
+        <Play />
+      )}
+      {running ? "Остановить" : "Запустить"}
+    </button>
+  );
+  const sidebar = (
+    <>
+      <div className="brand">
+        <img src="/logo.svg" width="35" alt="" />
         Секретарь
-        <span className={online ? "status green" : "status"}>
-          <i />
-          {offline
-            ? "Нет связи"
-            : !state
-              ? "Загрузка"
-              : state.pairing
-                ? "Привязка"
-                : online
-                  ? "Бот запущен"
-                  : state.status === "retry"
-                    ? "Переподключение"
-                    : state.hasToken
-                      ? "Бот остановлен"
-                      : "Не подключён"}
-        </span>
-        {state?.hasToken && !state.pairing && (
-          <button
-            className="soft control"
-            disabled={busy || offline}
-            onClick={start}
-          >
-            {busy ? (
-              <LoaderCircle className="spin" />
-            ) : running ? (
-              <Square />
-            ) : (
-              <Play />
-            )}
-            {running ? "Остановить" : "Запустить"}
-          </button>
-        )}
         <button
-          className="logout"
-          onClick={logout}
+          className="mobile"
+          onClick={() => drawer.current?.close()}
+          aria-label="Закрыть меню"
+        >
+          <X />
+        </button>
+      </div>
+      <nav aria-label="Панель управления">
+        {groups.map(([title, items]) => (
+          <div key={title}>
+            <span>{title}</span>
+            {items.map((page) => {
+              const [name, Icon] = tabs[page];
+              return (
+                <a
+                  key={page}
+                  aria-current={tab === page ? "page" : undefined}
+                  href={"#" + page}
+                  onClick={() => drawer.current?.close()}
+                >
+                  <Icon />
+                  {name}
+                  {page === "access" &&
+                    (!state.hasPassword || state.initialPassword) && (
+                      <i title="Задайте пароль" />
+                    )}
+                </a>
+              );
+            })}
+          </div>
+        ))}
+      </nav>
+      <div className="account">
+        <span className="avatar">A</span>
+        <div>
+          admin<small>Администратор</small>
+        </div>
+        <button
+          onClick={() => {
+            drawer.current?.close();
+            logout();
+          }}
           title="Выйти из панели"
           aria-label="Выйти из панели"
         >
           <LogOut />
         </button>
-      </header>
-      <section className="hero">
-        <div className="art">
-          <img src="/assistant.png" alt="" />
-        </div>
-        <h1>Настройки бота</h1>
-        <p>
-          {state?.config.username
-            ? "@" + state.config.username
-            : "Подключите Telegram и выберите нейросеть"}
-        </p>
-      </section>
-      <nav>
-        {(Object.keys(tabs) as Tab[]).map((page) => {
-          const [name, Icon] = tabs[page];
-          return (
-            <a
-              key={page}
-              className={tab === page ? "active" : ""}
-              href={"#" + page}
-            >
-              <Icon />
-              {name}
-              {page === "ai" && !state?.hasKey && <i title="Нет ключа" />}
-            </a>
-          );
-        })}
-      </nav>
-      {offline && (
-        <p className="warning">
-          Нет связи с сервером. Проверьте Docker и запустите start.cmd.
-        </p>
-      )}
-      {(!state.hasPassword || state.initialPassword) && tab !== "access" && (
-        <a href="#access" className="hint">
-          {state.initialPassword
-            ? "Сменить стандартный пароль →"
-            : "Задать пароль для входа под логином admin →"}
-        </a>
-      )}
-      {tab === "access" ? (
-        <Access state={state} refresh={refresh} notify={notify} />
-      ) : (
-        <Panels
-          key={tab}
-          tab={tab}
-          state={state}
-          notify={notify}
-          refresh={refresh}
-        />
-      )}
-      {notice.text && (
-        <div role="status" className={"toast " + (notice.error ? "error" : "")}>
-          {notice.error ? <AlertCircle /> : <CheckCircle />}
-          {notice.text}
-        </div>
-      )}
-    </main>
+      </div>
+    </>
+  );
+  return (
+    <div className="shell">
+      <aside className="rail">{sidebar}</aside>
+      <dialog
+        ref={drawer}
+        className="drawer"
+        onClick={(e) => {
+          if (e.target === drawer.current) drawer.current.close();
+        }}
+      >
+        <div className="rail">{sidebar}</div>
+      </dialog>
+      <main className="workspace">
+        <header className="topbar">
+          <button
+            className="mobile"
+            aria-label="Открыть меню"
+            onClick={() => drawer.current?.showModal()}
+          >
+            <Menu />
+          </button>
+          <h1>{pageTitle}</h1>
+          {state.preview && <span className="preview-tag">Локально</span>}
+          <div className="live">
+            <i className={offline ? "red" : "green"} />
+            <span>{offline ? "Нет связи" : "Обновлено " + updated}</span>
+          </div>
+          <button
+            title="Обновить данные"
+            aria-label="Обновить данные"
+            className="reload"
+            disabled={refreshing}
+            onClick={async () => {
+              setRefreshing(true);
+              await refresh();
+              setTimeout(() => setRefreshing(false), 500);
+            }}
+          >
+            <RefreshCw className={refreshing ? "spin" : ""} />
+          </button>
+        </header>
+        {offline && (
+          <p className="warning">
+            Нет связи с сервером. Показаны последние доступные данные.
+          </p>
+        )}
+        {tab === "overview" ? (
+          <Dashboard
+            state={state}
+            status={status}
+            online={online}
+            control={control}
+          />
+        ) : tab === "monitor" ? (
+          <SystemMonitor data={state.monitor} />
+        ) : tab === "docker" ? (
+          <DockerMonitor
+            fleet={state.fleet}
+            offline={offline}
+            refresh={refresh}
+            notify={notify}
+            telegramReady={
+              online &&
+              state.config.admin_enabled &&
+              state.config.admin_sources !== "server"
+            }
+          />
+        ) : tab === "alerts" ? (
+          <Alerts
+            state={state}
+            notify={notify}
+            refresh={refresh}
+            offline={offline}
+          />
+        ) : tab === "events" ? (
+          <Journal events={state.events} />
+        ) : (
+          <div className={tab === "admin" ? "settings admin-page" : "settings"}>
+            {tab === "telegram" && state.hasToken && !state.pairing && (
+              <div className="botbar">
+                <strong>@{state.config.username}</strong>
+                <span className={online ? "status green" : "status"}>
+                  <i />
+                  {status}
+                </span>
+                {control}
+              </div>
+            )}
+            {tab === "access" ? (
+              <Access state={state} refresh={refresh} notify={notify} />
+            ) : (
+              <Panels
+                key={tab}
+                tab={tab}
+                state={state}
+                notify={notify}
+                refresh={refresh}
+              />
+            )}
+          </div>
+        )}
+        {notice.text && (
+          <div
+            role="status"
+            className={"toast " + (notice.error ? "error" : "")}
+          >
+            {notice.error ? <AlertCircle /> : <CheckCircle />}
+            {notice.text}
+          </div>
+        )}
+      </main>
+    </div>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

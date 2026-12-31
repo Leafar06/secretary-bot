@@ -1,0 +1,22 @@
+name: secretary-preview
+services:
+  secretary:
+    restart: "no"
+    environment:
+      SECRETARY_PUBLIC_ORIGIN: ""
+      SECRETARY_PREVIEW: "1"
+      SECRETARY_METRICS: /metrics/snapshot.json
+      SECRETARY_COMMAND: /run/secretary-request.json
+    volumes:
+      - ./.local/metrics:/metrics:ro
+      - type: bind
+        source: ./.local/request.json
+        target: /run/secretary-request.json
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /proc/1/net/dev
+        target: /host-net
+        read_only: true
+        bind:
+          create_host_path: false

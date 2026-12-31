@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import os
 from pathlib import Path
 import re
@@ -7,7 +7,7 @@ import sys
 import webbrowser
 from typing import Literal
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,8 +15,12 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 from auth import SESSION_TTL, Throttled
 
-from storage import Store, Settings, PROMPT_FIELDS
+from storage import Store, Settings, PROMPT_FIELDS, AlertRules
+from alerts import AlertEngine, deliver
 from bot import Bot
+from dashboard import Overview, events, docker_snapshot
+from administrator import report
+from docker_actions import attach, bridge
 from presets import Template
 from providers import Problem, configure, models
 
@@ -40,8 +44,30 @@ class PasswordChange(BaseModel):
     password: str = Field(min_length=4, max_length=256)
 
 
+class AlertUpdate(BaseModel, extra="forbid"):
+    alerts: AlertRules
+    previousAlerts: AlertRules
+
+
+class DockerTarget(BaseModel, extra="forbid"):
+    id: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class DockerPermission(DockerTarget):
+    access: Literal["view", "panel", "both"]
+
+
+class DockerCommand(DockerTarget):
+    action: Literal["start", "stop", "restart"]
+
+
+class DockerConfirm(BaseModel, extra="forbid"):
+    code: str = Field(pattern=r"^[0-9a-f]{10}$")
+
+
 AI_FIELDS = {"provider", "model", "base_url", "protocol", "temperature", "max_tokens",
              "context", "limit", "daily_requests", "key"}
+ADMIN_OPTIONS = {"admin_enabled", "admin_sources", "admin_ai", "admin_private"}
 
 
 def apply_settings(current, patch):
@@ -61,17 +87,28 @@ def create_app(folder=DATA, transport=None):
         store = Store(folder)
         store.access.prepare_password()
         async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
-            app.state.bot = Bot(store, client)
+            app.state.overview = Overview(folder)
+            app.state.overview.sample()
+            app.state.bot = Bot(store, client, app.state.overview)
             app.state.control = asyncio.Lock()
-            store.event("Локальный сервер запущен", "ok")
+            store.event("Панель управления запущена", "ok")
             if store.running() and store.settings.owner and store.settings.token:
                 try:
                     await app.state.bot.start()
                 except Problem as exc:
                     app.state.bot.error = str(exc)
+            collector = asyncio.create_task(app.state.overview.collect())
+            app.state.alerts = AlertEngine(app.state.bot)
+            watcher = asyncio.create_task(app.state.alerts.run())
             try:
                 yield
             finally:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
+                collector.cancel()
+                with suppress(asyncio.CancelledError):
+                    await collector
                 await app.state.bot.stop(shutdown=True)
                 store.db.close()
 
@@ -112,7 +149,18 @@ def create_app(folder=DATA, transport=None):
     async def blocked(request, exc):
         return JSONResponse({"detail": "Слишком много попыток. Подождите 5 минут или войдите по коду."}, 429)
 
-    def signed_in(request, token, *, warn_password=False):
+    async def stop_revoked_pairing():
+        bot = app.state.bot
+        if bot.pairing:
+            async with app.state.control:
+                if bot.pairing and not bot.pairing.valid(bot.store.access):
+                    await bot.stop()
+
+    async def signed_in(request, token, *, warn_password=False):
+        access = app.state.bot.store.access
+        if access.valid(request.state.token, request.state.origin):
+            access.logout(request.state.token)
+        await stop_revoked_pairing()
         response = JSONResponse({"ok": True, "warnPassword": warn_password})
         response.set_cookie(value=token, max_age=SESSION_TTL, **request.state.cookie)
         return response
@@ -122,14 +170,16 @@ def create_app(folder=DATA, transport=None):
         token = app.state.bot.store.access.exchange(data.code, request.state.origin)
         if not token:
             return JSONResponse({"detail": "Код неверный или истёк. Запросите новый код."}, 401)
-        return signed_in(request, token)
+        app.state.bot.store.event("Вход в панель по коду", "ok")
+        return await signed_in(request, token)
 
     @app.post("/api/password-login")
     async def password_login(request: Request, data: PasswordLogin):
         token = await app.state.bot.store.access.sign_in(data.username, data.password, request.state.origin)
         if not token:
             return JSONResponse({"detail": "Неверный логин или пароль."}, 401)
-        return signed_in(request, token, warn_password=data.password == "password")
+        app.state.bot.store.event("Вход в панель по паролю", "ok")
+        return await signed_in(request, token, warn_password=data.password == "password")
 
     @app.post("/api/password")
     async def password(request: Request, data: PasswordChange):
@@ -139,11 +189,13 @@ def create_app(folder=DATA, transport=None):
             request.state.token, request.state.origin, data.current, data.password)
         if not token:
             raise Problem("Проверьте текущий пароль или войдите заново по коду.")
-        return signed_in(request, token)
+        app.state.bot.store.event("Пароль панели изменён", "ok")
+        return await signed_in(request, token)
 
     @app.post("/api/logout")
     async def logout(request: Request):
         app.state.bot.store.access.logout(request.state.token)
+        await stop_revoked_pairing()
         response = JSONResponse({"ok": True})
         response.delete_cookie(**request.state.cookie)
         return response
@@ -164,50 +216,145 @@ def create_app(folder=DATA, transport=None):
         return {"ok": True}
 
     @app.get("/api/state")
-    async def state(request: Request):
+    async def state(request: Request, view: Literal["overview", "events", "monitor", "docker", "alerts"] | None = None):
         bot = app.state.bot
         store = bot.store
         cfg = store.settings
-        return {"config": cfg.model_dump(exclude={"token", "key", "owner"}),
+        extra = {}
+        if view == "overview":
+            extra["overview"] = app.state.overview.snapshot(store.db)
+        elif view == "events":
+            extra["events"] = events(store.db, 100)
+        elif view == "monitor":
+            extra["monitor"] = app.state.overview.system_snapshot()
+        elif view == "docker":
+            fleet, worker = await asyncio.to_thread(lambda: (docker_snapshot(), bridge()))
+            check_session(request)
+            cfg = store.settings
+            attach(fleet, worker, cfg.docker_access)
+            extra["fleet"] = fleet
+        elif view == "alerts":
+            extra["alertStatus"] = app.state.alerts.public()
+        recent_code = store.access.recent_code(request.state.token)
+        return {**extra, "config": cfg.model_dump(exclude={"token", "key", "owner", "detached_owner", "docker_access"}),
+                "preview": os.getenv("SECRETARY_PREVIEW") == "1",
                 "hasPassword": store.access.has_password(),
                 "initialPassword": store.access.initial_password(),
-                "recentCode": store.access.recent_code(request.state.token),
-                "pairing": bot.pairing.public() if bot.pairing else None,
+                "recentCode": recent_code,
+                "telegramProofRequired": cfg.needs_telegram_proof(recent_code),
+                "pairing": bot.pairing.public(store.access.digest(request.state.token)) if bot.pairing else None,
                 "hasKey": bool(cfg.key), "hasToken": bool(cfg.token),
                 "status": bot.status, "error": bot.error, "aiError": bot.ai_error,
                 "canConnect": bot.can_connect, "secretaryError": bot.secretary_error,
                 "secretary": bot.secretary.public() if bot.secretary else None,
                 "canJoin": bot.can_join, "canRead": bot.can_read}
 
+    @app.get("/api/admin/report")
+    async def preview_report(source: Literal["all", "server", "docker"]):
+        text, _ = await report(app.state.overview, source)
+        return {"text": text}
+
+    def check_session(request: Request):
+        # A queued request may outlive the session checked by the middleware.
+        if not app.state.bot.store.access.valid(request.state.token, request.state.origin):
+            raise HTTPException(status_code=401, detail="Войдите в панель.")
+
+    @app.post("/api/docker/access")
+    async def docker_access(request: Request, data: DockerPermission):
+        bot = app.state.bot
+        async with app.state.control, bot.lock:
+            check_session(request)
+            await bot.docker.access(data.id, data.access, lambda: check_session(request))
+        return {"ok": True}
+
+    def actor(request):
+        return "panel:" + app.state.bot.store.access.digest(request.state.token).hex()
+
+    @app.post("/api/docker/prepare")
+    async def prepare_docker(request: Request, data: DockerCommand):
+        return await app.state.bot.docker.prepare(actor(request), data.id, data.action)
+
+    @app.post("/api/docker/confirm")
+    async def confirm_docker(request: Request, data: DockerConfirm):
+        message = await app.state.bot.docker.confirm(actor(request), data.code, lambda: check_session(request))
+        return {"message": message}
+
+    @app.post("/api/docker/cancel")
+    async def cancel_docker(request: Request, data: DockerConfirm):
+        app.state.bot.docker.cancel(actor(request), data.code)
+        return {"ok": True}
+
+    @app.post("/api/settings/alerts")
+    async def save_alerts(request: Request, data: AlertUpdate):
+        bot = app.state.bot
+        async with app.state.control, bot.lock:
+            check_session(request)
+            cfg = bot.store.settings
+            if cfg.alerts != data.previousAlerts:
+                raise HTTPException(status_code=409, detail="Правила изменились. Обновите форму.")
+            rules = data.alerts
+            updated = cfg.model_copy(update={"alerts": rules})
+            if rules.enabled and not updated.has_alert_rules():
+                raise Problem("Выберите хотя бы одно доступное правило.")
+            if rules != cfg.alerts:
+                bot.store.save(updated)
+                bot.store.event("Обновлены правила уведомлений")
+        return {"ok": True}
+
+    @app.post("/api/alerts/test")
+    async def test_alert(request: Request):
+        async with app.state.control:
+            check_session(request)
+            await deliver(app.state.bot, "🔔 Проверка уведомлений\nБот-администратор может отправлять вам сообщения.")
+            app.state.bot.store.event("Отправлено проверочное уведомление в Telegram", "ok")
+        return {"ok": True}
+
     @app.post("/api/settings/{section}")
-    async def save(request: Request, section: Literal["telegram", "ai", "persona"], patch: dict):
+    async def save(request: Request, section: Literal["telegram", "ai", "persona", "admin"], patch: dict):
         previous = {}
-        if section == "persona":
+        admin_base = None
+        if section == "admin":
+            # Full forms in an old browser tab lack a baseline. Don't let them reset permissions.
+            if "previousAdmin" in patch or ("previousPrompts" in patch and ADMIN_OPTIONS <= patch.keys()):
+                admin_base = patch.pop("previousAdmin", {})
+                if not isinstance(admin_base, dict):
+                    raise Problem("Проверьте настройки администратора.")
+        if section in ("persona", "admin"):
+            allowed = PROMPT_FIELDS if section == "persona" else {"admin_prompt"}
             previous = patch.pop("previousPrompts", {})
-            if not isinstance(previous, dict) or not previous.keys() <= PROMPT_FIELDS:
+            if not isinstance(previous, dict) or not previous.keys() <= allowed:
                 raise Problem("Проверьте формат промптов.")
-            if "previousPrompt" in patch:
+            if section == "persona" and "previousPrompt" in patch:
                 previous["prompt"] = patch.pop("previousPrompt")
         fields = {"telegram": {"token", "owner_username"}, "ai": AI_FIELDS,
+                  "admin": ADMIN_OPTIONS | {"admin_prompt"},
                   "persona": {"name", "welcome"} | PROMPT_FIELDS}
         if not patch or not patch.keys() <= fields[section]:
             raise Problem("Неизвестные настройки.")
         bot = app.state.bot
         async with app.state.control, bot.lock:
+            check_session(request)
             current = bot.store.settings
+            if admin_base is not None and admin_base != current.model_dump(include=ADMIN_OPTIONS):
+                raise HTTPException(status_code=409, detail="Настройки администратора изменились. Обновите форму.")
             if any(key in patch and old != getattr(current, key) for key, old in previous.items()):
                 raise Problem("Промпт изменён в другом окне или в Telegram. Сверьте текст перед сохранением.")
             cfg = apply_settings(current, patch)
+            if section == "admin" and cfg.admin_private and not cfg.admin_ai:
+                raise Problem("Для разбора личных сообщений включите нейросеть.")
             if section == "telegram":
                 if bot.task:
                     raise Problem("Перед изменением токена или владельца остановите бота.")
+                if current.needs_telegram_proof(bot.store.access.recent_code(request.state.token)):
+                    raise HTTPException(status_code=403, detail="Для смены или отключения Telegram войдите заново по одноразовому коду.")
                 if patch != {"token": ""}:
                     name = cfg.owner_username.removeprefix("@")
                     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{20,}", cfg.token):
                         raise Problem("Проверьте токен бота.")
                     if not re.fullmatch(r"[a-zA-Z0-9_]{1,32}", name) or name.isdigit():
                         raise Problem("Укажите свой @username из настроек Telegram.")
-                    await bot.start(pair_token=cfg.token, owner_username=name)
+                    await bot.start(pair_token=cfg.token, owner_username=name,
+                                    session=bot.store.access.digest(request.state.token), origin=request.state.origin)
                     return {"ok": True}
                 cfg.username = cfg.owner = cfg.owner_username = ""
             if section == "ai":
@@ -215,7 +362,12 @@ def create_app(folder=DATA, transport=None):
                 if not cfg.key and patch != {"key": ""}:
                     raise Problem("Введите API-ключ.")
                 bot.ai_error = ""
-            bot.store.save(cfg, keep_session=request.state.token)
+            bot.store.save(cfg, keep_digest=bot.store.access.digest(request.state.token))
+            if section in ("admin", "telegram"):
+                bot.docker.clear()
+            bot.store.event({"telegram": "Telegram отключён", "ai": "Изменены настройки нейросети",
+                             "admin": "Изменены настройки администратора",
+                             "persona": "Изменено поведение бота"}[section])
         return {"ok": True}
 
     @app.get("/api/presets")
@@ -223,15 +375,18 @@ def create_app(folder=DATA, transport=None):
         return list(app.state.bot.presets.items())
 
     @app.post("/api/presets")
-    async def add_preset(template: Template):
+    async def add_preset(request: Request, template: Template):
+        check_session(request)
         return app.state.bot.presets.save(template)
 
     @app.post("/api/presets/{key}/edit")
-    async def edit_preset(key: str, template: Template):
+    async def edit_preset(request: Request, key: str, template: Template):
+        check_session(request)
         return app.state.bot.presets.save(template, key)
 
     @app.post("/api/presets/{key}/remove")
-    async def remove_preset(key: str):
+    async def remove_preset(request: Request, key: str):
+        check_session(request)
         app.state.bot.presets.remove(key)
         return {"ok": True}
 
@@ -239,13 +394,14 @@ def create_app(folder=DATA, transport=None):
     async def clear_context(request: Request):
         bot = app.state.bot
         async with bot.lock:
-            if not bot.store.access.valid(request.state.token, request.state.origin):
-                return JSONResponse({"detail": "Войдите в панель."}, 401)
+            check_session(request)
             bot.store.forget()
+            bot.store.event("Контекст бота очищен")
         return {"ok": True}
 
     @app.post("/api/models")
-    async def catalog(patch: dict):
+    async def catalog(request: Request, patch: dict):
+        check_session(request)
         if not patch.keys() <= {"provider", "base_url", "protocol", "key"}:
             raise Problem("Проверьте параметры провайдера.")
         bot = app.state.bot
@@ -254,8 +410,9 @@ def create_app(folder=DATA, transport=None):
         return await models(bot.client, cfg)
 
     @app.post("/api/telegram/groups")
-    async def groups(action: Literal["check", "enable"]):
+    async def groups(request: Request, action: Literal["check", "enable"]):
         async with app.state.control:
+            check_session(request)
             bot = app.state.bot
             token = bot.store.settings.token
             if not token or bot.pairing:
@@ -269,8 +426,9 @@ def create_app(folder=DATA, transport=None):
         return {"ok": True}
 
     @app.post("/api/telegram/secretary")
-    async def secretary(action: Literal["check", "enable"]):
+    async def secretary(request: Request, action: Literal["check", "enable"]):
         async with app.state.control:
+            check_session(request)
             bot = app.state.bot
             token = bot.store.settings.token
             if not token or bot.pairing:
@@ -286,11 +444,12 @@ def create_app(folder=DATA, transport=None):
         return {"ok": True}
 
     @app.post("/api/telegram/{action}")
-    async def telegram(action: Literal["start", "stop"]):
+    async def telegram(request: Request, action: Literal["start", "stop"]):
         async with app.state.control:
+            check_session(request)
             bot = app.state.bot
             if action == "start":
-                await bot.start()
+                await bot.start(validate=lambda: check_session(request))
             else:
                 await bot.stop()
         return {"ok": True}

@@ -12,6 +12,8 @@
   box-sizing: border-box;
 }
 body {
+  margin: 0;
+  background: #0e0f14;
   min-width: 320px;
 }
 main {
@@ -24,14 +26,11 @@ h2,
 p {
   margin: 0;
 }
-header,
 button,
 .primary,
 .soft,
 .row,
 .actions,
-nav,
-nav a,
 .status,
 h2,
 small.green,
@@ -42,13 +41,7 @@ summary,
   align-items: center;
   gap: 9px;
 }
-header {
-  height: 84px;
-  font-size: 21px;
-  font-weight: 640;
-  letter-spacing: -0.55px;
-  gap: 12px;
-}
+
 .status {
   font-size: 13px;
   font-weight: 480;
@@ -184,30 +177,6 @@ h1 {
   max-width: 60%;
   margin-top: 8px;
   color: #c6beda;
-}
-nav {
-  gap: 26px;
-  border-bottom: 1px solid var(--edge);
-  margin: 15px 0 20px;
-}
-nav a {
-  color: var(--muted);
-  font-size: 15px;
-  font-weight: 520;
-  position: relative;
-  justify-content: center;
-  padding: 16px 4px;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
-}
-nav i {
-  color: #edbb6a;
-  width: 6px;
-  height: 6px;
-}
-nav .active {
-  color: var(--accent);
-  border-color: #a37aff;
 }
 .card {
   margin-top: 15px;
@@ -491,14 +460,7 @@ details[open] > summary svg {
   main {
     padding: 0 16px 36px;
   }
-  header {
-    height: 72px;
-    font-size: 18px;
-    gap: 8px;
-  }
-  header img {
-    width: 31px;
-  }
+
   .control {
     min-height: 34px;
     padding: 0 10px;
@@ -532,16 +494,6 @@ details[open] > summary svg {
   .row {
     gap: 9px;
   }
-  nav {
-    gap: 0;
-    justify-content: space-between;
-    margin: 9px 0 14px;
-  }
-  nav a {
-    font-size: 14px;
-    padding: 14px 1px;
-    gap: 6px;
-  }
   .grid {
     gap: 10px;
   }
@@ -569,10 +521,6 @@ details[open] > summary svg {
     font-size: 12px;
     margin-top: 6px;
   }
-  nav a {
-    font-size: 13px;
-  }
-  nav a svg,
   .box {
     display: none;
   }
@@ -603,16 +551,11 @@ details[open] > summary svg {
     font-size: 13px;
   }
 }
-.logout {
-  padding: 9px;
-  border: 1px solid var(--edge);
-  border-radius: 10px;
-  background: #191a23;
-  color: var(--muted);
-}
+
 .entrance {
   display: grid;
   min-height: 100dvh;
+  grid-template-columns: minmax(0, 1fr);
   align-items: center;
   justify-items: center;
   padding: 32px 16px;
@@ -708,30 +651,7 @@ details[open] > summary svg {
 .login .brand {
   position: relative;
 }
-@media (max-width: 540px) {
-  nav a {
-    font-size: 12px;
-    gap: 3px;
-  }
-  nav a svg {
-    display: none;
-  }
-  nav a i {
-    display: none;
-  }
-}
-@media (max-width: 365px) {
-  nav {
-    flex-wrap: wrap;
-  }
-  nav a {
-    width: 50%;
-  }
-  .control {
-    font-size: 0;
-    gap: 0;
-  }
-}
+
 @media (max-width: 450px) {
   .login form,
   .password-notice {

@@ -22,6 +22,8 @@ class OwnerAccess:
         self.cipher = cipher
         self.lock = asyncio.Lock()
         self.initial_hash = None
+        self.revision = 0
+        self.telegram_code = None
         db.executescript("""
             CREATE TABLE IF NOT EXISTS login_code (
                 id INTEGER PRIMARY KEY, value BLOB, expires INTEGER, attempts INTEGER
@@ -50,12 +52,27 @@ class OwnerAccess:
                 return
             self.initial_hash = row[0]
 
-    def issue(self):
+    def issue(self, *, telegram=False):
         code = f"{secrets.randbelow(100_000_000):08d}"
+        value = self.cipher.encrypt(code.encode())
         with self.db:
             self.db.execute("REPLACE INTO login_code VALUES (1,?,?,?)",
-                            (self.cipher.encrypt(code.encode()), int(time.time()) + CODE_TTL, MAX_ATTEMPTS))
+                            (value, int(time.time()) + CODE_TTL, MAX_ATTEMPTS))
+        self.telegram_code = value if telegram else None
         return code
+
+    def cancel_delivery(self, value):
+        # A separate CLI process may already have replaced the code.
+        if value:
+            with self.db:
+                self.db.execute("DELETE FROM login_code WHERE value=?", (value,))
+            if self.telegram_code == value:
+                self.telegram_code = None
+
+    def contains_code(self, text):
+        row = self.db.execute("SELECT value FROM login_code WHERE expires>? AND attempts>0",
+                              (int(time.time()),)).fetchone()
+        return bool(row and self.cipher.decrypt(row[0]) in text.encode())
 
     def exchange(self, code, origin):
         now = int(time.time())
@@ -112,8 +129,9 @@ class OwnerAccess:
         return False
 
     async def sign_in(self, username, password, origin):
+        revision = self.revision
         async with self.lock:
-            if not await self._verify(username, password):
+            if not await self._verify(username, password) or revision != self.revision:
                 return None
             with self.db:
                 self.db.execute("DELETE FROM failed_logins")
@@ -132,6 +150,7 @@ class OwnerAccess:
                 self.db.execute("DELETE FROM failed_logins")
                 self.db.execute("DELETE FROM sessions")
                 self.db.execute("DELETE FROM login_code")
+                self.revision += 1
                 return self._session(origin)
 
     @staticmethod
@@ -141,15 +160,19 @@ class OwnerAccess:
     def valid(self, token, origin):
         if not token or len(token) != 43:
             return False
+        return self.valid_session(self.digest(token), origin)
+
+    def valid_session(self, digest, origin):
         return self.db.execute(
             "SELECT 1 FROM sessions WHERE digest=? AND origin=? AND expires>?",
-            (self.digest(token), origin, int(time.time()))).fetchone() is not None
+            (digest, origin, int(time.time()))).fetchone() is not None
 
     def logout(self, token):
         with self.db:
             self.db.execute("DELETE FROM sessions WHERE digest=?", (self.digest(token),))
 
     def revoke_all(self):
+        self.revision += 1
         with self.db:
             self.db.execute("DELETE FROM sessions")
             self.db.execute("DELETE FROM login_code")

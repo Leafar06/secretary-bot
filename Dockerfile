@@ -14,12 +14,12 @@ COPY requirements.txt .
 RUN pip install --disable-pip-version-check --no-cache-dir -r requirements.txt
 RUN groupadd --gid 10001 secretary && useradd --uid 10001 --gid 10001 --no-create-home secretary \
     && install -d -m 700 -o 10001 -g 10001 /data/app
-COPY auth.py bot.py storage.py server.py providers.py presets.py ./
+COPY auth.py bot.py storage.py server.py providers.py presets.py dashboard.py administrator.py alerts.py docker_actions.py ./
 USER 10001:10001
 
 FROM backend AS tests
 COPY --from=frontend /build/dist ./dist
-COPY test_app.py .
+COPY test_app.py monitor.py docker_agent.py .
 RUN python -m unittest -v
 
 FROM backend AS runtime

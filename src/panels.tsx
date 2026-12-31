@@ -12,11 +12,17 @@ import {
   UserRoundCheck,
   BookOpen,
 } from "lucide-react";
-import type { Tab } from "./main";
-import { api, State, Notify } from "./api";
+import { api, Config, State, Notify } from "./api";
 import { PresetDialog } from "./presets";
+import { AdminSettings, ReportPreview } from "./administrator";
 
 const prompts = [
+  [
+    "admin_prompt",
+    "Промпт администратора",
+    "/prompt_admin",
+    "Задайте язык, стиль и порядок разбора показателей.",
+  ],
   [
     "secretary_prompt",
     "Ответы от моего имени",
@@ -39,6 +45,11 @@ const prompts = [
 type PromptKey = (typeof prompts)[number][0];
 type PromptEdits = Partial<Record<PromptKey, { base: string; text: string }>>;
 
+function adminOptions(cfg: Config) {
+  const { admin_enabled, admin_sources, admin_ai, admin_private } = cfg;
+  return { admin_enabled, admin_sources, admin_ai, admin_private };
+}
+
 const providers: Record<string, [string, string]> = {
   openrouter: ["OpenRouter", "openrouter/free"],
   openai: ["OpenAI", "gpt-4o-mini"],
@@ -50,7 +61,7 @@ const providers: Record<string, [string, string]> = {
   custom: ["Свой API", ""],
 };
 type Props = {
-  tab: Exclude<Tab, "access">;
+  tab: "telegram" | "ai" | "persona" | "admin";
   state: State;
   notify: Notify;
   refresh: () => Promise<void>;
@@ -58,6 +69,12 @@ type Props = {
 export function Panels({ tab, state, notify, refresh }: Props) {
   const cfg = state.config;
   const [draft, set] = useState(cfg);
+  const [adminBase, setAdminBase] = useState(() => adminOptions(cfg));
+  const adminConflict =
+    tab === "admin" &&
+    (Object.keys(adminBase) as (keyof typeof adminBase)[]).some(
+      (key) => cfg[key] !== adminBase[key],
+    );
   const [edits, setEdits] = useState<PromptEdits>({});
   const [library, openLibrary] = useState<{
     key: PromptKey;
@@ -80,6 +97,7 @@ export function Panels({ tab, state, notify, refresh }: Props) {
     }));
   }
   const [secret, input] = useState("");
+  const [ownerCode, setOwnerCode] = useState("");
   const [busy, wait] = useState(false);
   const [models, list] = useState<string[]>([]);
   const tg = tab === "telegram",
@@ -115,6 +133,17 @@ export function Panels({ tab, state, notify, refresh }: Props) {
   }
   function submit(e: FormEvent) {
     e.preventDefault();
+    if (tg && state.telegramProofRequired) {
+      run(async () => {
+        try {
+          await api("login", { code: ownerCode });
+          notify("Аккаунт подтверждён на 5 минут.");
+        } finally {
+          setOwnerCode("");
+        }
+      });
+      return;
+    }
     if (
       tg &&
       state.hasToken &&
@@ -163,9 +192,16 @@ export function Panels({ tab, state, notify, refresh }: Props) {
         ...changed,
         previousPrompts,
       },
+      admin: {
+        ...adminOptions(draft),
+        previousAdmin: adminBase,
+        ...changed,
+        previousPrompts,
+      },
     };
     run(async () => {
       await api("settings/" + tab, body[tab]);
+      if (tab === "admin") setAdminBase(adminOptions(draft));
       input("");
       setEdits({});
       notify(
@@ -237,20 +273,26 @@ export function Panels({ tab, state, notify, refresh }: Props) {
     return (
       <section className="card">
         <h2>Подтвердите аккаунт @{pairing.username}</h2>
-        <p>
-          Откройте @{pairing.bot} и нажмите «Запустить». Одноразовая ссылка
-          действует 10 минут. Не пересылайте её другим людям.
-        </p>
+        {pairing.url ? (
+          <p>
+            Откройте @{pairing.bot} и нажмите «Запустить». Ссылка действует 10
+            минут. Выход из панели отменяет привязку. Не пересылайте ссылку.
+          </p>
+        ) : (
+          <p>Откройте ссылку в том браузере, где вы начали привязку.</p>
+        )}
         {state.error && <p className="warning">{state.error}</p>}
         <div className="actions">
-          <a
-            className="primary"
-            href={pairing.url}
-            target="_blank"
-            rel="noreferrer"
-          >
-            Открыть Telegram <ExternalLink />
-          </a>
+          {pairing.url && (
+            <a
+              className="primary"
+              href={pairing.url}
+              target="_blank"
+              rel="noreferrer"
+            >
+              Открыть Telegram <ExternalLink />
+            </a>
+          )}
           <button className="soft" onClick={refresh}>
             Проверить статус
           </button>
@@ -272,6 +314,12 @@ export function Panels({ tab, state, notify, refresh }: Props) {
     <>
       {tg && (
         <>
+          {state.preview && (
+            <p className="warning">
+              Это локальная копия. Для проверки используйте отдельного бота.
+              Рабочий токен уже может использоваться на сервере.
+            </p>
+          )}
           {state.error && <p className="warning">{state.error}</p>}
           {state.hasToken && (
             <section className="card">
@@ -373,6 +421,10 @@ export function Panels({ tab, state, notify, refresh }: Props) {
                 <strong>@{cfg.username} ваш вопрос</strong> или нажмите
                 «Ответить» на сообщении бота. Повторно упоминать его не нужно.
               </p>
+              <p>
+                В группе указывайте имя бота сразу после команды, например{" "}
+                <code>/ask@{cfg.username} ваш вопрос</code>.
+              </p>
               {state.canJoin === false && (
                 <p className="warning">Добавление бота в группы отключено.</p>
               )}
@@ -427,7 +479,47 @@ export function Panels({ tab, state, notify, refresh }: Props) {
                   : "Подключение Telegram"}
                 <ChevronDown />
               </summary>
-              {running ? (
+              {state.telegramProofRequired ? (
+                <>
+                  {state.hasToken ? (
+                    <p>
+                      Для смены аккаунта, токена или отключения Telegram
+                      подтвердите, что вы владелец. Отправьте{" "}
+                      <code>/login</code> боту в личном чате. Если бот выключен,
+                      запустите его или получите код в терминале из папки
+                      проекта.
+                    </p>
+                  ) : (
+                    <p>
+                      Для повторной привязки Telegram подтвердите, что вы
+                      владелец. Получите код в терминале из папки проекта.
+                    </p>
+                  )}
+                  <p>
+                    <code>
+                      {state.preview
+                        ? "docker compose -p secretary-preview -f compose.yaml -f compose.preview.yaml exec -T secretary python auth.py"
+                        : "docker compose exec -T secretary python auth.py"}
+                    </code>
+                  </p>
+                  <label>
+                    Одноразовый код
+                    <input
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      placeholder="8 цифр"
+                      pattern="[0-9]{8}"
+                      maxLength={8}
+                      required
+                      value={ownerCode}
+                      onChange={(e) => setOwnerCode(e.target.value)}
+                    />
+                  </label>
+                  <div className="actions">
+                    <button className="primary">Подтвердить</button>
+                  </div>
+                </>
+              ) : running ? (
                 <p>Остановите бота кнопкой вверху, чтобы изменить привязку.</p>
               ) : (
                 <>
@@ -695,6 +787,27 @@ export function Panels({ tab, state, notify, refresh }: Props) {
               </details>
             </>
           )}
+          {tab === "admin" && (
+            <>
+              {adminConflict && (
+                <div className="warning" role="alert">
+                  Настройки изменились в другой вкладке. Обновите переключатели
+                  и источник данных. Черновик промпта сохранится.
+                  <button
+                    type="button"
+                    className="soft control"
+                    onClick={() => {
+                      setAdminBase(adminOptions(cfg));
+                      set(cfg);
+                    }}
+                  >
+                    Обновить форму
+                  </button>
+                </div>
+              )}
+              <AdminSettings draft={draft} set={set} state={state} />
+            </>
+          )}
           {tab === "persona" && (
             <>
               <h2>Поведение бота</h2>
@@ -718,7 +831,12 @@ export function Panels({ tab, state, notify, refresh }: Props) {
                 />
               </label>
               <h2 className="more">Системные промпты</h2>
+            </>
+          )}
+          {(tab === "persona" || tab === "admin") && (
+            <>
               {prompts.map(([key, label, command, description]) => {
+                if ((key === "admin_prompt") !== (tab === "admin")) return null;
                 const text = edits[key]?.text ?? cfg[key];
                 return (
                   <div key={key} className="prompt-field">
@@ -786,30 +904,35 @@ export function Panels({ tab, state, notify, refresh }: Props) {
                   </div>
                 );
               })}
-              <details className="more">
-                <summary>
-                  Команды владельца
-                  <ChevronDown />
-                </summary>
-                <p>
-                  В личке откройте /presets и выберите шаблон. Примените его
-                  через /save или отмените через /cancel. Команда /keep название
-                  сохранит черновик как новый шаблон.
-                </p>
-                <p>
-                  Отправьте боту в личку команду под нужным полем, чтобы увидеть
-                  промпт. Для замены добавьте текст после команды, например
-                  «/prompt_me Отвечай кратко». Дополните черновик через /append,
-                  сохраните через /save или отмените через /cancel.
-                </p>
-              </details>
+              {tab === "persona" && (
+                <details className="more">
+                  <summary>
+                    Команды владельца
+                    <ChevronDown />
+                  </summary>
+                  <p>
+                    В личке откройте /presets и выберите шаблон. Примените его
+                    через /save или отмените через /cancel. Команда /keep
+                    название сохранит черновик как новый шаблон.
+                  </p>
+                  <p>
+                    Отправьте боту в личку команду под нужным полем, чтобы
+                    увидеть промпт. Для замены добавьте текст после команды,
+                    например «/prompt_me Отвечай кратко». Дополните черновик
+                    через /append, сохраните через /save или отмените через
+                    /cancel.
+                  </p>
+                </details>
+              )}
             </>
           )}
           {!tg && (
             <div className="actions">
               <button
                 className="primary"
-                disabled={prompts.some(([key]) => hasConflict(key))}
+                disabled={
+                  adminConflict || prompts.some(([key]) => hasConflict(key))
+                }
               >
                 {busy ? <LoaderCircle className="spin" /> : <Save />}Сохранить
               </button>
@@ -822,6 +945,7 @@ export function Panels({ tab, state, notify, refresh }: Props) {
           )}
         </fieldset>
       </form>
+      {tab === "admin" && <ReportPreview source={draft.admin_sources} />}
       {library && (
         <PresetDialog
           field={library.key}
@@ -847,8 +971,9 @@ export function Panels({ tab, state, notify, refresh }: Props) {
             и сообщения в Telegram сохранятся.
           </p>
           <p>
-            Чтобы очистить только один диалог, отправьте /clear в Telegram. В
-            группе это может сделать только владелец бота.
+            В личке отправьте <code>/clear</code>. В группе только владелец
+            может очистить контекст командой{" "}
+            <code>/clear@{cfg.username || "имя_бота"}</code>.
           </p>
           <div className="actions">
             <button className="soft red" disabled={busy} onClick={clearContext}>
