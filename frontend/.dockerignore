@@ -1,0 +1,14 @@
+**
+!Dockerfile
+!package.json
+!package-lock.json
+!tsconfig.json
+!index.html
+!src/*.ts
+!src/*.tsx
+!src/*.css
+!public/assistant.png
+!public/logo.svg
+**/.env*
+**/*.key
+**/*.db*

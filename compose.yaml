@@ -1,13 +1,16 @@
 name: secretary-bot
 services:
   secretary:
-    build: .
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: runtime
     restart: unless-stopped
     ports:
       - "127.0.0.1:8765:8765"
     environment:
-      TZ: ${SECRETARY_TZ:-Europe/Samara}
-      SECRETARY_PUBLIC_ORIGIN: ${SECRETARY_PUBLIC_ORIGIN:-}
+      TZ: ${SECRETARY_TZ}
+      SECRETARY_PUBLIC_ORIGIN: ${SECRETARY_PUBLIC_ORIGIN}
     volumes:
       - data:/data
     read_only: true

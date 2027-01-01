@@ -1,0 +1,30 @@
+FROM node:24-bookworm-slim AS frontend
+WORKDIR /build
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/tsconfig.json frontend/index.html ./
+COPY frontend/public/assistant.png frontend/public/logo.svg public/
+COPY frontend/src/ src/
+RUN npm run build
+
+FROM python:3.11-slim-bookworm AS backend
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 SECRETARY_DATA_DIR=/data/app
+WORKDIR /app
+COPY backend/requirements.txt .
+RUN pip install --disable-pip-version-check --no-cache-dir -r requirements.txt
+RUN groupadd --gid 10001 secretary && useradd --uid 10001 --gid 10001 --no-create-home secretary \
+    && install -d -m 700 -o 10001 -g 10001 /data/app
+COPY backend/*.py ./backend/
+COPY scripts/auth.py ./
+COPY --from=frontend /build/dist ./frontend/dist
+USER 10001:10001
+
+FROM backend AS tests
+COPY backend/tests/ ./backend/tests/
+COPY scripts/*.py ./scripts/
+RUN python -m unittest discover -v -s backend/tests -t .
+
+FROM backend AS runtime
+ENV SECRETARY_SERVER=1
+EXPOSE 8765
+CMD ["python", "-m", "uvicorn", "backend.server:create_app", "--factory", "--host", "0.0.0.0", "--port", "8765", "--no-access-log", "--no-proxy-headers"]
