@@ -7,11 +7,15 @@ COPY frontend/public/assistant.png frontend/public/logo.svg public/
 COPY frontend/src/ src/
 RUN npm run build
 
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
+
 FROM python:3.11-slim-bookworm AS backend
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 SECRETARY_DATA_DIR=/data/app
 WORKDIR /app
-COPY backend/requirements.txt .
-RUN pip install --disable-pip-version-check --no-cache-dir -r requirements.txt
+COPY backend/pyproject.toml backend/uv.lock ./
+RUN --mount=from=uv,source=/uv,target=/bin/uv \
+    uv sync --locked --no-dev --no-cache --no-python-downloads
+ENV PATH="/app/.venv/bin:${PATH}"
 RUN groupadd --gid 10001 secretary && useradd --uid 10001 --gid 10001 --no-create-home secretary \
     && install -d -m 700 -o 10001 -g 10001 /data/app
 COPY backend/*.py ./backend/

@@ -1,6 +1,7 @@
 **
 !backend/Dockerfile
-!backend/requirements.txt
+!backend/pyproject.toml
+!backend/uv.lock
 !backend/*.py
 !backend/tests/*.py
 !scripts/*.py

@@ -1,4 +1,5 @@
 @echo off
+setlocal
 cd /d "%~dp0.."
 call "scripts\check-preview-context.cmd"
 if errorlevel 1 exit /b 1
@@ -13,13 +14,10 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-if exist ".venv\Scripts\pythonw.exe" (
-    start "" ".venv\Scripts\pythonw.exe" -I "scripts\monitor.py"
-    start "" ".venv\Scripts\pythonw.exe" -I "scripts\docker_agent.py"
-    start "" ".venv\Scripts\pythonw.exe" -I "scripts\host_agent.py" --preview
-) else (
-    start "" pythonw.exe -I "scripts\monitor.py"
-    start "" pythonw.exe -I "scripts\docker_agent.py"
-    start "" pythonw.exe -I "scripts\host_agent.py" --preview
-)
+set "worker_python=pythonw.exe"
+if exist ".venv\Scripts\pythonw.exe" set "worker_python=.venv\Scripts\pythonw.exe"
+if exist "backend\.venv\Scripts\pythonw.exe" set "worker_python=backend\.venv\Scripts\pythonw.exe"
+start "" "%worker_python%" -I "scripts\monitor.py"
+start "" "%worker_python%" -I "scripts\docker_agent.py"
+start "" "%worker_python%" -I "scripts\host_agent.py" --preview
 start "" "http://127.0.0.1:8765/#monitor"
