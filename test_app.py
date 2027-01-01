@@ -21,6 +21,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.messages = []
         self.requests = []
         self.calls = []
+        self.balances = []
+        self.balance = {"is_available": True, "balance_infos": [
+            {"currency": "CNY", "total_balance": "10.001234", "granted_balance": "1.00",
+             "topped_up_balance": "9.001234"}]}
         self.failure = None
         self.sent = asyncio.Event()
         self.read = []
@@ -41,6 +45,9 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_guest_blocked(self):
         self.client.cookies.clear()
         for method,path in [("get","state"),("get","state?view=overview"),("get","state?view=events"),
+                            ("get","state?view=maintenance"),("get","state?view=updates"),
+                            ("post","admin/diagnose"),("post","host/prepare"),("post","host/confirm"),
+                            ("get","state?view=finance"),("post","finance/refresh"),
                             ("get","state?view=monitor"),("get","state?view=docker"),
                             ("post","docker/access"),("post","docker/prepare"),("post","docker/confirm"),("post","docker/cancel"),
                             ("get","admin/report?source=all"), ("post","settings/admin"),
@@ -80,6 +87,328 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("overview", journal)
         self.assertNotIn("overview", (await self.client.get("state")).json())
         self.assertFalse(self.requests)
+
+    async def finance(self, days=7):
+        response = await self.client.get(f"state?view=finance&days={days}")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("secret-key", response.text)
+        return response.json()["finance"]
+
+    async def test_finance_account_history(self):
+        await self.post("settings/ai", provider="openai", key="secret-key")
+        self.assertEqual((await self.client.post("finance/refresh")).status_code, 400)
+        self.assertFalse(self.balances)
+        self.balance["balance_infos"].append({"currency":"USD", "total_balance":"0.15",
+                                               "topped_up_balance":"0.15", "granted_balance":"0"})
+        await self.post("settings/ai", provider="deepseek", key="secret-key")
+        # Saving a new key schedules the initial snapshot without opening the tab.
+        initial = await self.finance()
+        req = self.balances[-1]
+        self.assertEqual((req.method, str(req.url)), ("GET", "https://api.deepseek.com/user/balance"))
+        self.assertEqual(req.headers["authorization"], "Bearer secret-key")
+        self.assertEqual(initial["balances"][0]["total_balance"], "10.001234")
+        self.assertIsNone(initial["balances"][0]["change"])
+        self.balance["balance_infos"][0].update(total_balance="9.990003", topped_up_balance="8.990003")
+        await self.post("finance/refresh")
+        count = len(self.balances)
+        data = await self.finance(1)
+        self.assertEqual(len(self.balances), count)
+        self.assertEqual(data["balances"][0]["change"], "-0.011231")
+        self.assertEqual(data["balances"][1]["change"], "0.00")
+        self.assertTrue(data["available"])
+        self.assertNotIn("finance", (await self.client.get("state")).json())
+        self.balance["balance_infos"][0]["total_balance"] = "secret-key"
+        await self.post("finance/refresh")
+        stale = await self.finance()
+        self.assertTrue(stale["error"])
+        self.assertEqual(stale["updated"], data["updated"])
+        await self.post("settings/ai", key="new-key")
+        await self.post("finance/refresh")
+        self.assertEqual((await self.finance())["balances"], [])
+        self.assertNotIn(b"secret-key", (Path(self.temp.name)/"bot.db").read_bytes())
+
+    async def test_finance_usage(self):
+        self.linked_owner()
+        store = self.app.state.bot.store
+        store.record(store.settings, 500, 0.01)
+        await self.post("settings/ai", provider="deepseek", key="secret-key", model="deepseek-flash")
+        self.usage = {"total_tokens": 25, "prompt_tokens": 18, "completion_tokens": 7,
+                      "prompt_cache_hit_tokens": 16, "prompt_cache_miss_tokens": 2,
+                      "completion_tokens_details": {"reasoning_tokens": 5}}
+        await self.telegram("Вопрос")
+        totals = (await self.finance())["usage"]
+        self.assertEqual(totals, dict(requests=1, known=1, tokens=25, prompt=18, completion=7,
+                                      cached=16, uncached=2, reasoning=5))
+        self.usage = {}
+        await self.telegram("Ещё")
+        day = (await self.finance())["today"]
+        with store.db:
+            store.db.execute("""INSERT INTO usage(created,tokens,provider)
+                             VALUES(date(?, '-1 day'),40,'deepseek')""", (day,))
+        today = (await self.finance(1))["usage"]
+        self.assertEqual((today["requests"], today["known"], today["tokens"]), (2, 1, 25))
+        week = await self.finance()
+        self.assertEqual(week["usage"]["tokens"], 65)
+        self.assertIsNone(week["usage"]["prompt"])
+        self.assertEqual(len(week["daily"]), 2)
+        self.assertEqual((await self.client.get("state?view=finance&days=999")).status_code, 400)
+
+    async def test_finance_midnight_and_restart(self):
+        from datetime import date, timedelta
+        from finance import Finance
+        await self.post("settings/ai", provider="deepseek", key="secret-key")
+        first = await self.finance()
+        tomorrow = date.today() + timedelta(days=1)
+        with patch("finance.date") as clock:
+            clock.today.return_value = tomorrow
+            following = await self.finance(1)
+            self.assertEqual(following["daily"], [])
+            self.assertIsNone(following["since"])
+            self.assertEqual(following["updated"], first["updated"])
+        store = Store(Path(self.temp.name))
+        try:
+            report = Finance(store, None).report(30)
+            self.assertEqual(report["balances"], first["balances"])
+            self.assertEqual(report["updated"], first["updated"])
+        finally:
+            store.db.close()
+
+    async def test_finance_old_response_discarded(self):
+        await self.post("settings/ai", provider="deepseek", key="secret-key")
+        await self.finance()
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def delayed(client, cfg):
+            if cfg.key == "secret-key":
+                entered.set()
+                await release.wait()
+                return {"available":True, "balances":{"CNY":{"total_balance":"111.111"}}}
+            return {"available":False, "balances":{"CNY":{"total_balance":"0"}}}
+        with patch("finance.deepseek_balance", delayed):
+            task = asyncio.create_task(self.client.post("finance/refresh"))
+            await asyncio.wait_for(entered.wait(), 2)
+            await self.post("settings/ai", key="new-key")
+            release.set()
+            await task
+            data = await self.finance()
+            self.assertFalse(data["available"])
+            self.assertNotIn("111.111", str(data))
+            self.assertEqual(data["balances"][0]["total_balance"], "0")
+
+    async def test_finance_missing_text_and_invalid_counts(self):
+        self.linked_owner()
+        await self.post("settings/ai", provider="deepseek", key="secret-key")
+        self.usage = {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens":18,
+                      "prompt_tokens_details":{"cached_tokens":8},
+                      "completion_tokens_details":{"reasoning_tokens":6}}
+        self.failure = "no_text"
+        await self.telegram("Первый вопрос")
+        self.assertEqual(self.messages[-1]["text"], UNAVAILABLE)
+        self.assertEqual((await self.finance())["usage"]["cached"], 8)
+        self.usage = {"total_tokens":-1, "prompt_tokens":True, "completion_tokens":"abc"}
+        self.failure = None
+        await self.telegram("Второй вопрос")
+        self.assertEqual(self.messages[-1]["text"], "ответ")
+        data = (await self.finance())["usage"]
+        self.assertEqual((data["tokens"], data["requests"], data["known"]), (18, 2, 1))
+        self.assertIsNone(data["prompt"])
+
+    async def test_operations_independent_installations(self):
+        other = create_app(Path(self.temp.name)/"other", httpx.MockTransport(self.provider))
+        await self.enterAsyncContext(other.router.lifespan_context(other))
+        other_client = await self.enterAsyncContext(httpx.AsyncClient(
+            base_url="http://127.0.0.1:8765/api/", headers={"X-Secretary":"panel"},
+            transport=httpx.ASGITransport(app=other)))
+        first = self.app.state.bot
+        second = other.state.bot
+        other_access = second.store.access
+        foreign_cookie = self.client.cookies.get("secretary_local")
+        other_client.cookies.set("secretary_local",foreign_cookie)
+        for path, body in [("settings/telegram",dict(token=self.token,owner_username="Alice")),
+                           ("host/prepare",dict(action="reboot")), ("admin/diagnose",{})]:
+            self.assertEqual((await other_client.post(path,json=body)).status_code,401)
+        other_client.cookies.clear()
+        self.assertEqual((await other_client.post("login",json={"code":other_access.issue()})).status_code,200)
+        await self.post("settings/telegram",token=self.token,owner_username="Alice")
+        token2="987654321:"+"z"*32
+        self.bot_identity = dict(id=987654321, username="different_bot",is_bot=True)
+        response = await other_client.post("settings/telegram",json=dict(token=token2,owner_username="Bob"))
+        self.assertEqual(response.status_code,200)
+        link1,link2 = first.pairing.code,second.pairing.code
+        async def message(bot,uid,name,text):
+            await bot.handle({"text":text,"from":{"id":uid,"username":name},"chat":{"type":"private","id":uid}})
+        await message(second,456,"Bob","/start "+link1)
+        self.assertFalse(second.store.settings.owner)
+        await message(first,123,"Alice","/start "+link1)
+        await message(second,456,"Bob","/start "+link2)
+        self.assertEqual(second.store.settings.username,"different_bot")
+        await message(second,123,"Bob","/login")
+        self.assertIn("недоступна",self.messages[-1]["text"])
+        await message(first,123,"Alice","/login")
+        code = re.search(r"[0-9]{8}",self.messages[-1]["text"])[0]
+        self.assertEqual((await other_client.post("login",json={"code":code})).status_code,401)
+        self.assertEqual((await self.client.post("login",json={"code":code})).status_code,200)
+        self.assertNotEqual((Path(self.temp.name)/"master.key").read_bytes(),
+                            (Path(self.temp.name)/"other/master.key").read_bytes())
+        self.assertEqual(first.store.settings.owner,"123")
+        self.assertEqual(second.store.settings.owner,"456")
+        self.assertNotIn(token2,(await other_client.get("state")).text)
+
+    async def test_operations_wrong_bot_identity(self):
+        self.bot_identity = dict(id=999,username="other_bot",is_bot=True)
+        result = await self.client.post("settings/telegram",json=dict(token=self.token,owner_username="Alice"))
+        self.assertEqual(result.status_code,400)
+        self.assertIsNone(self.app.state.bot.pairing)
+
+    async def test_review_diagnosis_filters_login_code(self):
+        self.linked_owner()
+        await self.post("settings/ai",key="secret-key")
+        await self.post("settings/admin", admin_enabled=True,admin_ai=True)
+        code=self.access.issue()
+        result=await self.client.post("admin/diagnose",json=dict(question="Что означает "+code))
+        self.assertEqual(result.status_code,400)
+        self.assertNotIn(code,result.text)
+        self.assertFalse(self.calls)
+
+    async def test_review_expired_proof_during_pairing(self):
+        self.linked_owner()
+        bot=self.app.state.bot
+        async def webhook(token,method,**kwargs):
+            if method=="getUpdates":
+                await asyncio.Event().wait()
+            with bot.store.db as db:
+                db.execute("UPDATE sessions SET verified_until=0")
+            return {}
+        with patch.object(bot,"identify",return_value="other_bot"),patch.object(bot,"tg",webhook):
+            result=await self.client.post("settings/telegram",json=dict(owner_username="Next",token=self.token))
+            self.assertEqual(result.status_code,403)
+            self.assertIsNone(bot.pairing)
+
+    async def test_operations_diagnosis(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="secret-key", daily_requests=2)
+        self.assertEqual((await self.client.post("admin/diagnose",json={})).status_code,400)
+        await self.post("settings/admin",admin_enabled=True,admin_ai=True)
+        await self.telegram("/diagnose",user=456)
+        self.assertFalse(self.calls)
+        self.app.state.bot.ai_error = "secret-raw-error"
+        fleet = dict(timestamp=int(time.time()), containers=[dict(name="worker",state="running",
+                     status="Up",stats=None,restarts=4,faults={"timeout":3,"secret-key":1})])
+        with patch("administrator.docker_snapshot",return_value=fleet):
+            self.assertEqual((await self.post("admin/diagnose"))["text"],"ответ")
+            await self.telegram("/diagnose")
+            self.assertEqual(len(self.requests),2)
+            for request in self.requests:
+                self.assertIn("таймаут",str(request))
+                self.assertIn("перезапусков",str(request))
+                self.assertNotIn("secret-",str(request))
+        self.assertEqual((await self.client.post("admin/diagnose", json={"action":"reboot"})).status_code,422)
+        self.assertEqual(len(self.requests),2)
+
+    async def test_operations_actions(self):
+        root = Path(self.temp.name)
+        target = root/"command"
+        target.touch()
+        state = dict(timestamp=time.time(),nonce="a"*32,revision="b"*40,latest="c"*40,count=1,
+                     checked=int(time.time()),preview=False,images=[],extra="private")
+        with patch.dict("os.environ", SECRETARY_HOST=str(root/"host.json"), SECRETARY_HOST_REQUEST=str(target)):
+            def publish(**changes):
+                (root/"host.json").write_text(json.dumps(state | changes))
+            publish()
+            response = await self.client.get("state?view=updates")
+            self.assertEqual(response.status_code,200)
+            self.assertNotIn('"extra"',response.text)
+            self.assertNotIn("a"*32,response.text)
+            self.assertEqual(response.json()["host"]["latest"],"c"*40)
+            self.assertEqual((await self.client.post("host/prepare",json={"action":"shell"})).status_code,422)
+            ticket = await self.post("host/prepare",action="update")
+            async with httpx.AsyncClient(base_url=self.client.base_url,headers={"X-Secretary":"panel"},
+                        transport=httpx.ASGITransport(app=self.app)) as other:
+                await other.post("login",json={"code":self.access.issue()})
+                self.assertEqual((await other.post("host/confirm",json={"code":ticket["code"]})).status_code,400)
+                self.assertFalse(target.read_bytes())
+            publish(latest="d"*40)
+            self.assertEqual((await self.client.post("host/confirm",json={"code":ticket["code"]})).status_code,400)
+            self.assertEqual(target.read_bytes(),b"")
+            ticket = await self.post("host/prepare",action="update")
+            await self.post("host/confirm",code=ticket["code"])
+            self.assertEqual(json.loads(target.read_text())["target"],"d"*40)
+            self.assertEqual((await self.client.post("host/confirm",json={"code":ticket["code"]})).status_code,400)
+            for changes in ({"timestamp":0},{"preview":True},{"busy":True}):
+                publish(**changes)
+                self.assertEqual((await self.client.post("host/prepare",json={"action":"reboot"})).status_code,400)
+            publish()
+            self.client.cookies.clear()
+            await self.post("password-login", username="admin",password="password")
+            self.assertEqual((await self.client.post("host/prepare",json={"action":"reboot"})).status_code,403)
+
+    async def test_operations_host_proof_expiry(self):
+        root = Path(self.temp.name)
+        status, target = root/"state.json",root/"request"
+        with patch.dict("os.environ",SECRETARY_HOST=str(status),SECRETARY_HOST_REQUEST=str(target)):
+            def publish():
+                status.write_text(json.dumps(dict(timestamp=time.time(),nonce="c"*32,preview=False)))
+            publish()
+            with patch("auth.time.time",return_value=time.time()+290):
+                publish()
+                ticket=await self.post("host/prepare",action="reboot")
+            with patch("auth.time.time",return_value=time.time()+310):
+                publish()
+                r=await self.client.post("host/confirm",json={"code":ticket["code"]})
+                self.assertEqual(r.status_code,403)
+                self.assertFalse(target.exists())
+
+    async def test_operations_alerts(self):
+        await self.post("settings/ai",provider="deepseek",key="secret-key")
+        engine = await self.alert_setup("all",cpu=None,memory=None,disk=None,stopped=False,unhealthy=False,
+                                        missing=False,balance_cny=12,api=True,updates=True,reboot=True,
+                                        backup=True,restarts=True)
+        bot=self.app.state.bot
+        bot.api_failed=True
+        host=dict(reboot=True,count=2,latest="d"*40,backupFailed=True)
+        fleet={"containers":[dict(name="db",state="running",restarts=4)]}
+        with patch("alerts.host_status",return_value=host),patch("alerts.docker_snapshot",return_value=fleet):
+            for n in (0,5,10,15,20):
+                await engine.check(n)
+            self.assertEqual(len(self.messages),1)
+            for part in ("CNY","API","GitHub","копи","перезагруз","db"):
+                self.assertIn(part,self.messages[0]["text"])
+            self.assertEqual(self.messages[0]["chat_id"],123)
+            self.assertFalse(self.calls)
+            bot.api_failed=False
+            host.update(reboot=False,count=0,backupFailed=False)
+            fleet["containers"][0]["restarts"]=0
+            for n in (25,30,35):
+                await engine.check(n)
+            self.assertEqual(len(self.messages),2)
+            self.assertIn("Восстановлено",self.messages[-1]["text"])
+
+    async def test_review_no_fresh_balance_on_failed_check(self):
+        await self.post("settings/ai",provider="deepseek",key="secret-key")
+        await self.post("finance/refresh")
+        self.assertTrue(self.app.state.finance.fresh_balance())
+        self.balance = {"is_available":False, "balance_infos":[]}
+        await self.post("finance/refresh")
+        self.assertFalse(self.app.state.finance.fresh_balance())
+        previous = await self.finance()
+        self.assertTrue(previous["error"])
+        self.assertEqual(previous["balances"][0]["total_balance"],"10.001234")
+
+    async def test_review_expired_command_result(self):
+        root = Path(self.temp.name)
+        status, target = root/"state.json",root/"request"
+        with patch.dict("os.environ",SECRETARY_HOST=str(status),SECRETARY_HOST_REQUEST=str(target)):
+            def publish(nonce):
+                status.write_text(json.dumps(dict(timestamp=time.time(),nonce=nonce*32,preview=False,result="done")))
+            publish("c")
+            ticket = await self.post("host/prepare",action="check")
+            await self.post("host/confirm",code=ticket["code"])
+            async def view():
+                return (await self.client.get("state?view=updates")).json()["host"]
+            self.assertTrue((await view())["busy"])
+            with patch("operations.time.monotonic",return_value=time.monotonic()+15):
+                self.assertEqual((await view())["result"],"unconfirmed")
+            publish("d")
+            self.assertEqual((await view())["result"],"done")
 
     async def test_metrics_sampling(self):
         from dashboard import Overview
@@ -1185,6 +1514,28 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post("password-login",json={"username":"admin","password":"wrong"})).status_code,429)
         await self.post("login",code=self.access.issue())
 
+    async def test_operations_server_enrollment(self):
+        folder = Path(self.temp.name)/"new-install"
+        with patch.dict("os.environ",SECRETARY_SERVER="1"):
+            app = create_app(folder,httpx.MockTransport(self.provider))
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(base_url=self.client.base_url,headers={"X-Secretary":"panel"},
+                                         transport=httpx.ASGITransport(app=app)) as client:
+                access = app.state.bot.store.access
+                self.assertFalse(access.has_password())
+                self.assertEqual((await client.post("password-login",json=dict(username="admin",password="password"))).status_code,401)
+                self.assertEqual((await client.post("login",json=dict(code=access.issue()))).status_code,200)
+                self.assertEqual((await client.post("password",json=dict(password="password"))).status_code,400)
+                self.assertEqual((await client.post("password",json=dict(password="unique-pass"))).status_code,200)
+                body=dict(token=self.token,owner_username="Alice")
+                self.assertEqual((await client.post("settings/telegram",json=body)).status_code,403)
+                await client.post("login",json=dict(code=access.issue()))
+                self.assertEqual((await client.post("settings/telegram",json=body)).status_code,200)
+        with patch.dict("os.environ",SECRETARY_SERVER="1"):
+            app = create_app(folder,httpx.MockTransport(self.provider))
+        async with app.router.lifespan_context(app):
+            self.assertTrue(await app.state.bot.store.access.sign_in("admin","unique-pass","http://localhost:8765"))
+
     async def test_https_origin(self):
         with patch.dict("os.environ",SECRETARY_PUBLIC_ORIGIN="https://bot.example.org"):
             app = create_app(Path(self.temp.name)/"https",httpx.MockTransport(self.provider))
@@ -1196,13 +1547,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             client.headers["X-Forwarded-Proto"]="https"
             credentials = {"username":"admin","password":"password"}
             access = app.state.bot.store.access
-            self.assertTrue(await access.sign_in("admin","password","http://localhost:8765"))
+            self.assertIsNone(await access.sign_in("admin","password","http://localhost:8765"))
             result = await client.post("password-login",json=credentials)
-            self.assertEqual(result.status_code,200)
-            self.assertTrue(result.json()["warnPassword"])
-            self.assertIn("__Host-secretary",result.headers["set-cookie"])
-            self.assertEqual((await client.get("state")).status_code,200)
-            await client.post("logout")
+            self.assertEqual(result.status_code,401)
+            self.assertEqual((await client.get("state")).status_code,401)
             result = await client.post("login",json={"code":app.state.bot.store.access.issue()})
             self.assertIn("__Host-secretary",result.headers["set-cookie"])
             self.assertIn("Secure",result.headers["set-cookie"])
@@ -1211,6 +1559,9 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def provider(self, request):
         method = request.url.path.split("/")[-1]
+        if method == "balance":
+            self.balances.append(request)
+            return httpx.Response(200, json=self.balance)
         if method in ("completions", "messages", "responses"):
             self.calls.append(request)
             if self.failure == "timeout":
@@ -1231,10 +1582,11 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"data": {"label": "ok"}})
         if method == "completions":
             self.requests.append(json.loads(request.content))
-            return httpx.Response(200, json={"choices": [{"message": {"content": "ответ"}}],
-                                             "usage": {"cost": .05, "total_tokens": 24}})
+            text = "" if self.failure == "no_text" else "ответ"
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}],
+                                             "usage": getattr(self, "usage", {"cost": .05, "total_tokens": 24})})
         if method == "getMe":
-            result = {"username": "test_bot", "is_bot": True, "can_connect_to_business": True}
+            result = getattr(self,"bot_identity",{"id":12345,"username": "test_bot", "is_bot": True, "can_connect_to_business": True})
         elif method == "getBusinessConnection":
             connection_id = json.loads(request.content)["business_connection_id"]
             self.connections.append(connection_id)

@@ -34,6 +34,24 @@ const containerRules = [
     "Docker пометил контейнер как unhealthy.",
   ],
   ["missing", "Нет данных Docker", "Сборщик перестал обновлять показатели."],
+  [
+    "restarts",
+    "Частые перезапуски",
+    "От трёх автоматических перезапусков за 10 минут.",
+  ],
+] as const;
+const extraRules = [
+  [
+    "api",
+    "Ошибка API нейросети",
+    "По последнему запросу бота. Следующий успешный ответ снимает предупреждение.",
+  ],
+  ["updates", "Обновление на GitHub", "Новый коммит в ветке main."],
+  [
+    "backup",
+    "Сбой резервного копирования",
+    "Копирование данных перед обновлением не удалось.",
+  ],
 ] as const;
 
 function same(a: AlertRules, b: AlertRules) {
@@ -61,8 +79,12 @@ export function Alerts({ state, refresh, notify, offline }: Props) {
   const server = cfg.admin_sources !== "docker",
     docker = cfg.admin_sources !== "server";
   const valid =
-    (server && thresholds.some(([key]) => rules[key] !== null)) ||
-    (docker && containerRules.some(([key]) => rules[key]));
+    (server &&
+      (rules.reboot || thresholds.some(([key]) => rules[key] !== null))) ||
+    (docker && containerRules.some(([key]) => rules[key])) ||
+    extraRules.some(([key]) => rules[key]) ||
+    rules.balance_cny !== null ||
+    rules.balance_usd !== null;
   const update = (change: Partial<AlertRules>) => set({ ...rules, ...change });
   function reset() {
     baseline(current);
@@ -224,6 +246,12 @@ export function Alerts({ state, refresh, notify, offline }: Props) {
                   </label>
                 </div>
               ))}
+              <Toggle
+                title="Нужна перезагрузка"
+                hint="Ubuntu установила флаг перезагрузки. Требуется агент."
+                checked={rules.reboot}
+                change={(reboot) => update({ reboot })}
+              />
             </fieldset>
           </section>
           <section className="tile">
@@ -258,6 +286,81 @@ export function Alerts({ state, refresh, notify, offline }: Props) {
                   : "Нет свежего снимка Docker. Проверьте сборщик."}
               </small>
             )}
+          </section>
+          <section className="tile">
+            <h2>
+              <Bell />
+              Платформа
+            </h2>
+            <small>
+              Для проверки обновлений и копирования нужен агент сервера.
+            </small>
+            <fieldset>
+              {extraRules.map(([key, title, hint]) => (
+                <Toggle
+                  key={key}
+                  title={title}
+                  hint={hint}
+                  checked={rules[key]}
+                  change={(value) => update({ [key]: value })}
+                />
+              ))}
+            </fieldset>
+          </section>
+          <section className="tile">
+            <h2>
+              <CircleAlert />
+              Низкий баланс DeepSeek
+            </h2>
+            <small>
+              При остатке на уровне порога или ниже. Используется только валюта
+              из ответа DeepSeek.
+            </small>
+            <fieldset>
+              {(["balance_cny", "balance_usd"] as const).map((key, i) => (
+                <div key={key} className="alert-threshold">
+                  <span>{i ? "Доллары · USD" : "Юани · CNY"}</span>
+                  {rules[key] !== null ? (
+                    <label className="threshold-input currency-limit">
+                      <input
+                        aria-label={i ? "Порог USD" : "Порог CNY"}
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        max="100000"
+                        required
+                        value={rules[key] || ""}
+                        onChange={(e) =>
+                          update({ [key]: Number(e.target.value) })
+                        }
+                      />
+                    </label>
+                  ) : (
+                    <small>Выкл.</small>
+                  )}
+                  <label className="admin-toggle">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      aria-label={i ? "Баланс USD" : "Баланс CNY"}
+                      checked={rules[key] !== null}
+                      onChange={(e) =>
+                        update({
+                          [key]: e.target.checked
+                            ? (base[key] ?? (i ? 1 : 2))
+                            : null,
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+              ))}
+              <small>
+                {cfg.provider === "deepseek" && state.hasKey
+                  ? "Остаток проверяется каждые 15 минут."
+                  : "Подключите DeepSeek в разделе «Нейросеть»."}
+              </small>
+            </fieldset>
           </section>
         </div>
         <section className="tile alert-timing">

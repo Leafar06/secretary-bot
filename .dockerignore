@@ -14,6 +14,10 @@
 !requirements.txt
 !server.py
 !dashboard.py
+!finance.py
+!operations.py
+!host_agent.py
+!test_operations.py
 !docker_actions.py
 !docker_agent.py
 !administrator.py

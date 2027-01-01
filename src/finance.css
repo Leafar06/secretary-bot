@@ -1,0 +1,89 @@
+.finance {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--gap);
+  font-variant-numeric: tabular-nums;
+}
+.finance time {
+  color: var(--muted);
+  font-size: 13px;
+}
+.funds {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--gap);
+  margin: 16px 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--edge);
+  font-size: 17px;
+  overflow-wrap: anywhere;
+}
+.funds small {
+  margin-bottom: 5px;
+}
+.funds strong {
+  font-size: 21px;
+  color: #65dfbb;
+}
+.finance .metrics {
+  margin: 14px 0 0;
+  overflow-wrap: anywhere;
+}
+.finance-table {
+  overflow-x: auto;
+  margin-top: 12px;
+}
+.finance table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: right;
+  white-space: nowrap;
+  font-size: 14px;
+}
+.finance :is(th, td) {
+  padding: 13px 0 13px 12px;
+  border-bottom: 1px solid var(--edge);
+}
+.finance :is(th, td):first-child {
+  text-align: left;
+  padding-left: 0;
+}
+.finance th {
+  font-weight: 480;
+  color: var(--muted);
+}
+.token-volume {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 16px;
+}
+.token-volume > div {
+  flex: 1;
+  background: var(--edge);
+  border-radius: 6px;
+  overflow: hidden;
+  margin-right: auto;
+}
+.token-volume > div > div {
+  height: 6px;
+  background: var(--accent);
+  border-radius: inherit;
+}
+@media (max-width: 833px) {
+  .funds {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    font-size: 15px;
+  }
+  .funds strong {
+    font-size: 17px;
+  }
+}
+@media (max-width: 600px) {
+  .finance table {
+    font-size: 12px;
+  }
+  .token-volume > div {
+    display: none;
+  }
+}

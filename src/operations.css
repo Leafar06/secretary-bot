@@ -1,0 +1,149 @@
+.setup-guide {
+  margin-bottom: var(--gap);
+}
+.operations {
+  max-width: 1020px;
+  display: grid;
+  gap: var(--gap);
+  grid-template-columns: minmax(0, 1fr);
+}
+.operations > .warning,
+.operations > small {
+  margin: 0;
+}
+.operations > .warning svg {
+  width: 17px;
+  vertical-align: middle;
+  margin-right: 6px;
+}
+.op-status,
+.op-actions,
+.op-row,
+.diagnosis form,
+.diagnosis summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.op-status {
+  color: var(--accent);
+  font-size: 14px;
+}
+.op-versions,
+.op-process {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.op-versions {
+  margin: 18px 0 12px;
+  padding: 8px 0 18px;
+  border-block: 1px solid var(--edge);
+}
+.op-versions strong {
+  display: block;
+  font-size: 22px;
+  margin-top: 5px;
+}
+.op-process,
+.op-row,
+.op-commit {
+  border-top: 1px solid var(--edge);
+  margin-top: 14px;
+  padding-top: 14px;
+  font-size: 14px;
+}
+.op-process span:not(:first-child) {
+  text-align: right;
+  color: var(--muted);
+}
+.op-row {
+  justify-content: space-between;
+}
+.op-actions,
+.diagnosis form {
+  margin-top: 16px;
+}
+.op-shade {
+  position: fixed;
+  inset: 0;
+  background: #08090bcc;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  z-index: 50;
+}
+.op-confirm {
+  max-width: 475px;
+  width: 100%;
+  max-height: 90dvh;
+  overflow: auto;
+}
+.op-confirm pre {
+  overflow: auto;
+  max-height: 32dvh;
+}
+.diagnosis {
+  margin-bottom: 16px;
+  padding-block: 15px;
+}
+.diagnosis summary {
+  color: var(--accent);
+  font-size: 16px;
+  cursor: pointer;
+}
+.diagnosis summary:after {
+  content: "+";
+  margin-left: auto;
+}
+.diagnosis[open] summary:after {
+  content: "−";
+}
+.diagnosis input {
+  flex: 1 1 260px;
+  margin: 0;
+  min-width: 0;
+}
+.diagnosis-answer {
+  margin-top: 16px;
+  padding: 16px;
+  background: #101018;
+  border-radius: 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+.operations h2 {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.operations .soft {
+  white-space: normal;
+}
+.alert-page .currency-limit input {
+  padding: 8px;
+  width: 95px;
+}
+@media (max-width: 630px) {
+  .op-versions {
+    grid-template-columns: 1fr;
+  }
+  .op-versions > div {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .op-versions strong {
+    font-size: 16px;
+  }
+  .op-process {
+    font-size: 12px;
+  }
+  .diagnosis button {
+    width: 100%;
+  }
+}

@@ -1,9 +1,11 @@
 """Owner-only notifications from the existing monitor. No model calls or Docker control."""
 import asyncio
 import time
+from decimal import Decimal
 
 from dashboard import docker_snapshot
 from providers import Problem
+from operations import host_status
 
 
 def ready(bot):
@@ -74,6 +76,12 @@ class AlertEngine:
         if self.docker_error:
             return checks
         rows = {row["name"]: row for row in fleet["containers"]}
+        if rules.restarts:
+            for name, row in rows.items():
+                if row.get("restarts") is not None:
+                    bad = row["restarts"] >= 3
+                    checks["restarts:"+name] = (bad, " ".join(name.split())[:80] +
+                        (" · 3 и более перезапуска за 10 минут" if bad else " · частые перезапуски прекратились"), "restarts")
         if rules.stopped:
             new = {name for name, row in rows.items() if row["state"] in ("running", "restarting", "dead")}
             if new - self.known:
@@ -98,6 +106,34 @@ class AlertEngine:
                                            "unhealthy" if state == "running" else "stopped")
         return checks
 
+    def extra_checks(self, cfg):
+        enabled = cfg.active_rules()
+        checks = {}
+        if "api" in enabled and self.bot.api_failed is not None:
+            bad = self.bot.api_failed
+            checks["api"] = (bad, "API модели · " + ("последний запрос завершился ошибкой" if bad else "ответ получен"), "api")
+        if enabled & {"balance_cny","balance_usd"}:
+            for currency, row in self.bot.finance.fresh_balance().items():
+                rule = "balance_" + currency.lower()
+                if rule in enabled:
+                    limit = getattr(cfg.alerts, rule)
+                    total = row["total_balance"]
+                    checks[rule] = (Decimal(total) <= Decimal(str(limit)),
+                                    f"DeepSeek · {total} {currency} (порог {limit:g})", rule)
+        if enabled & {"updates","backup","reboot"}:
+            host = host_status()
+            if host:
+                for rule,key,bad,good in (
+                    ("backup","backupFailed","Ошибка резервного копирования перед обновлением","Резервная копия создана"),
+                    ("reboot","reboot","Ubuntu запрашивает перезагрузку","Перезагрузка больше не требуется")):
+                    if rule in enabled and host.get(key) is not None:
+                        checks[rule] = (host[key],bad if host[key] else good,rule)
+                if "updates" in enabled and host.get("count") is not None and not host.get("gitError"):
+                    bad = host["count"]>0
+                    checks["updates"] = (bad, "GitHub · " + ("доступна версия "+host["latest"][:10]
+                                         if bad else "установлена актуальная версия"),"updates")
+        return checks
+
     async def check(self, now):
         self.sync()
         cfg = self.store.settings
@@ -113,13 +149,14 @@ class AlertEngine:
             return
         revision = self.revision
         checks = {}
-        if cfg.admin_sources != "server" and (rules.stopped or rules.unhealthy or rules.missing):
+        if cfg.admin_sources != "server" and (rules.stopped or rules.unhealthy or rules.missing or rules.restarts):
             fleet = await asyncio.to_thread(docker_snapshot)
             if revision != self.store.alert_revision or not ready(self.bot):
                 return
             checks.update(self.docker_checks(rules, fleet))
         if cfg.admin_sources != "docker":
             checks.update(self.server_checks(rules))
+        checks.update(self.extra_checks(cfg))
         if self.last is not None and now - self.last > 10:
             self.pending.clear()
         self.last = now
@@ -132,7 +169,7 @@ class AlertEngine:
             active = self.active.get(key)
             # A new Docker fault needs its own delay, even during an existing incident.
             # Server labels include varying measurements, not distinct fault types.
-            container = key.startswith("container:")
+            container = key.startswith("container:") or key=="updates"
             if (not bad and not active) or (bad and active and (not container or active["label"] == label)):
                 self.pending.pop(key, None)
                 continue

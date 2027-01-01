@@ -37,11 +37,11 @@ class OwnerAccess:
             CREATE TABLE IF NOT EXISTS failed_logins (attempted INTEGER);
         """)
 
-    def prepare_password(self):
+    def prepare_password(self, *, server=False):
         # A cleared hash after an owner change must stay cleared.
         row = self.db.execute("SELECT password_hash FROM administrator WHERE id=1").fetchone()
         if row is None:
-            encoded = HASHER.hash("password")
+            encoded = None if server else HASHER.hash("password")
             with self.db:
                 self.db.execute("INSERT INTO administrator VALUES (1,?)", (encoded,))
             self.initial_hash = encoded
@@ -49,6 +49,12 @@ class OwnerAccess:
             try:
                 HASHER.verify(row[0], "password")
             except (VerificationError, InvalidHashError):
+                return
+            if server:
+                with self.db:
+                    self.db.execute("UPDATE administrator SET password_hash=NULL WHERE id=1")
+                    self.db.execute("DELETE FROM sessions")
+                    self.db.execute("DELETE FROM login_code")
                 return
             self.initial_hash = row[0]
 

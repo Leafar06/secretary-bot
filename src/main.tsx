@@ -22,6 +22,9 @@ import {
   ShieldCheck,
   Bot,
   KeyRound,
+  Wallet,
+  Wrench,
+  GitPullRequest,
 } from "lucide-react";
 import "@fontsource-variable/onest";
 import "./style.css";
@@ -32,9 +35,14 @@ import "./monitor.css";
 import { api, State, LoginRequired } from "./api";
 import { Panels } from "./panels";
 import { Alerts } from "./alerts";
+import { Finance } from "./finance";
+import { HostPage, Diagnosis } from "./operations";
 
 const tabs = {
   overview: ["Обзор", LayoutDashboard],
+  finance: ["Расходы", Wallet],
+  maintenance: ["Обслуживание", Wrench],
+  updates: ["Обновления", GitPullRequest],
   monitor: ["Мониторинг", Activity],
   docker: ["Docker", Boxes],
   admin: ["Администратор", Bot],
@@ -46,10 +54,10 @@ const tabs = {
   access: ["Доступ", ShieldCheck],
 } as const;
 const groups = [
-  ["Платформа", ["overview", "events"]],
-  ["Сервер", ["monitor", "docker", "admin", "alerts"]],
+  ["Платформа", ["overview", "finance", "events"]],
+  ["Сервер", ["monitor", "docker", "maintenance", "admin", "alerts"]],
   ["Telegram-бот", ["telegram", "ai", "persona"]],
-  ["Система", ["access"]],
+  ["Система", ["updates", "access"]],
 ] as const;
 export type Tab = keyof typeof tabs;
 const current = (): Tab =>
@@ -58,7 +66,7 @@ const current = (): Tab =>
     : "overview";
 function Login({ onLogin }: { onLogin: () => Promise<void> }) {
   const [byCode, mode] = useState(
-    localStorage.getItem("signInMethod") === "code",
+    localStorage.getItem("signInMethod") !== "password",
   );
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
@@ -159,8 +167,11 @@ function Login({ onLogin }: { onLogin: () => Promise<void> }) {
             {byCode ? (
               <>
                 <p>
-                  Отправьте <code>/login</code> боту в личном чате с аккаунта
-                  владельца. Код действует 5 минут.
+                  Получите код в личном чате своего бота по команде{" "}
+                  <code>/login</code>. Для первого входа на сервере выполните в
+                  папке проекта{" "}
+                  <code>docker compose exec -T secretary python auth.py</code>.
+                  Код действует 5 минут.
                 </p>
                 <label htmlFor="code">Одноразовый код</label>
                 <input
@@ -339,6 +350,7 @@ function App() {
   const drawer = useRef<HTMLDialogElement>(null);
   const [updated, updateTime] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const financeDays = useRef(7);
   const [tab, select] = useState(current);
   const [state, set] = useState<State>();
   const [locked, lock] = useState(false);
@@ -361,9 +373,19 @@ function App() {
       const page = current();
       const next = await api<State>(
         "state" +
-          (["overview", "events", "monitor", "docker", "alerts"].includes(page)
-            ? "?view=" + page
-            : ""),
+          (page === "finance"
+            ? "?view=finance&days=" + financeDays.current
+            : [
+                  "overview",
+                  "events",
+                  "monitor",
+                  "docker",
+                  "alerts",
+                  "maintenance",
+                  "updates",
+                ].includes(page)
+              ? "?view=" + page
+              : ""),
       );
       if (seq === serial.current) {
         set(next);
@@ -451,6 +473,7 @@ function App() {
   }
   const online = state?.status === "on" && !state.pairing && !offline;
   const pageTitle = tab === "overview" ? "Обзор системы" : tabs[tab][0];
+  const hasDeepSeek = state.config.provider === "deepseek" && state.hasKey;
   const status = offline
     ? "Нет связи"
     : state.pairing
@@ -564,6 +587,13 @@ function App() {
             disabled={refreshing}
             onClick={async () => {
               setRefreshing(true);
+              if (tab === "finance" && hasDeepSeek) {
+                try {
+                  await api("finance/refresh", {});
+                } catch (e) {
+                  notify((e as Error).message, true);
+                }
+              }
               await refresh();
               setTimeout(() => setRefreshing(false), 500);
             }}
@@ -583,8 +613,29 @@ function App() {
             online={online}
             control={control}
           />
+        ) : tab === "finance" ? (
+          <Finance
+            data={state.finance}
+            connected={hasDeepSeek}
+            onPeriod={(days) => {
+              financeDays.current = days;
+              refresh();
+            }}
+          />
+        ) : tab === "maintenance" || tab === "updates" ? (
+          <HostPage
+            key={tab}
+            updates={tab === "updates"}
+            state={state}
+            offline={offline}
+            notify={notify}
+            refresh={refresh}
+          />
         ) : tab === "monitor" ? (
-          <SystemMonitor data={state.monitor} />
+          <>
+            <Diagnosis state={state} offline={offline} />
+            <SystemMonitor data={state.monitor} />
+          </>
         ) : tab === "docker" ? (
           <DockerMonitor
             fleet={state.fleet}

@@ -1,0 +1,20 @@
+# Ubuntu only. Use with compose.yaml and the agent-generated release file.
+services:
+  secretary:
+    environment:
+      SECRETARY_HOST: /metrics/host.json
+      SECRETARY_HOST_REQUEST: /run/secretary-host.request
+      SECRETARY_METRICS: /metrics/snapshot.json
+    volumes:
+      - ./.local/metrics:/metrics:ro
+      - type: bind
+        source: ./.local/host.request
+        target: /run/secretary-host.request
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /proc/1/net/dev
+        target: /host-net
+        read_only: true
+        bind:
+          create_host_path: false

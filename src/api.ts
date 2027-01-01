@@ -6,6 +6,13 @@ export type AlertRules = {
   stopped: boolean;
   unhealthy: boolean;
   missing: boolean;
+  restarts: boolean;
+  balance_cny: number | null;
+  balance_usd: number | null;
+  api: boolean;
+  updates: boolean;
+  backup: boolean;
+  reboot: boolean;
   recovery: boolean;
   delay: number;
 };
@@ -82,7 +89,62 @@ export type Fleet =
       version: string;
       timestamp: number;
     };
+export type FinanceData = {
+  days: number;
+  updated: string | null;
+  since: string | null;
+  error: string;
+  available: boolean | null;
+  balances: {
+    currency: string;
+    total_balance: string;
+    topped_up_balance: string;
+    granted_balance: string;
+    change: string | null;
+  }[];
+  usage: {
+    requests: number;
+    known: number;
+    tokens: number | null;
+    prompt: number | null;
+    completion: number | null;
+    cached: number | null;
+    uncached: number | null;
+    reasoning: number | null;
+  };
+  daily: {
+    day: string;
+    requests?: number;
+    known?: number;
+    tokens?: number | null;
+    balance?: Record<string, string>;
+  }[];
+};
+export type Host = {
+  repository: string;
+  preview: boolean;
+  busy: boolean;
+  stage: string;
+  result: string;
+  checked: number | null;
+  revision: string;
+  latest: string;
+  count: number | null;
+  commits: string[];
+  gitError: boolean;
+  backup: string;
+  packages: number | null;
+  packageTime: number | null;
+  cache: number | null;
+  images: string[];
+  imageTime: number | null;
+  reboot: boolean | null;
+  disk: number[];
+  processes: { name: string; cpu: number; ram: number }[];
+};
 export type State = {
+  host?: Host | null;
+  finance?: FinanceData;
   alertStatus?: {
     active: string[];
     pending: number;

@@ -75,6 +75,7 @@ def command_help(cfg, *, private, admin):
             lines.append("/docker — состояние контейнеров")
         if cfg.admin_ai and cfg.key:
             lines.append("/admin вопрос — разобрать показатели с нейросетью")
+            lines.append("/diagnose — диагностика по метрикам и сводке ошибок")
         if cfg.admin_sources != "server":
             lines.extend(["\nУправление Docker", "/docker_manage — список разрешённых контейнеров"])
             if "both" in cfg.docker_access.values():
@@ -126,6 +127,7 @@ class Bot:
         self.presets = Presets(store)
         self.client = client
         self.ai_error = ""
+        self.api_failed = None
         self.can_join = None
         self.can_read = None
         self.can_connect = None
@@ -147,7 +149,8 @@ class Bot:
 
     async def identify(self, token):
         user = await self.tg(token, "getMe")
-        if not user.get("is_bot") or not user.get("username"):
+        if (not isinstance(user,dict) or user.get("is_bot") is not True or not user.get("username")
+                or type(user.get("id")) is not int or str(user["id"]) != token.partition(":")[0]):
             raise Problem("Проверьте токен бота.")
         self.can_join = user.get("can_join_groups")
         self.can_read = user.get("can_read_all_group_messages")
@@ -235,13 +238,19 @@ class Bot:
                 or (cfg.provider == "openrouter" and cfg.limit
                     and (usage["cost"] >= cfg.limit or usage["unknown"]))):
             raise Problem("Исчерпан дневной лимит или неизвестна стоимость запроса.")
-        answer, tokens, cost = await complete(self.client, cfg, messages, instruction=instruction)
+        try:
+            answer = await complete(self.client, cfg, messages, instruction=instruction, record=self.store.record)
+        except Problem:
+            self.api_failed = True
+            raise
+        self.api_failed = False
         self.ai_error = ""
-        self.store.record(cfg, tokens, cost)
         return answer
 
-    async def admin_answer(self, cfg, source, question):
+    async def admin_answer(self, cfg, source, question, validate=None):
         async with self.lock:
+            if validate:
+                validate()
             if cfg is not self.store.settings or not cfg.admin_enabled:
                 return "Администратор выключен или настройки изменились. Проверьте раздел «Администратор» в панели."
             if source == "all":
@@ -255,6 +264,13 @@ class Bot:
                 return "Разбор нейросетью выключен в разделе «Администратор».\n\n" + summary
             if not cfg.key:
                 return UNAVAILABLE + "\n\n" + summary
+            if source != "docker":
+                if self.api_failed is not None:
+                    summary += "\nПоследний вызов модели · " + ("ошибка" if self.api_failed else "успешно")
+                if cfg.provider == "deepseek" and self.finance.fresh_balance():
+                    summary += "\nDeepSeek · " + ("средств достаточно" if self.finance.available else "средств недостаточно")
+            if validate:
+                validate()
             # Never include private chat history or store the report in that history.
             messages = [{"role": "user", "content": f"Сводка мониторинга:\n{summary}\n\nВопрос владельца:\n{question}"}]
             try:
@@ -459,6 +475,8 @@ class Bot:
             if not admin:
                 return
             source = administrator.COMMANDS.get(command, "all")
+            if command == "/diagnose" and not argument:
+                argument = "Проведи диагностику."
             answer = await self.admin_answer(cfg, source, text if implicit else argument)
             for i in range(0, len(answer), 4000):
                 if cfg is not self.store.settings or self.pairing:

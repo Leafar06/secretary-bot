@@ -382,6 +382,32 @@ export function Dashboard({
   ] as const;
   return (
     <div className="overview">
+      {(!state.hasPassword || !state.hasToken || !state.hasKey) && (
+        <div className="tile setup-guide">
+          <h2>Настройка вашей платформы</h2>
+          <small>
+            У этой копии собственные бот, владелец и данные. Подключите бота из
+            @BotFather и подтвердите привязку в личном чате.
+          </small>
+          <div className="op-actions">
+            {!state.hasToken && (
+              <a className="soft" href="#telegram">
+                Подключить бота
+              </a>
+            )}
+            {!state.hasPassword && (
+              <a className="soft" href="#access">
+                Задать пароль
+              </a>
+            )}
+            {!state.hasKey && (
+              <a className="soft" href="#ai">
+                Подключить нейросеть
+              </a>
+            )}
+          </div>
+        </div>
+      )}
       <div className="metrics">
         <Metric
           icon={Cpu}

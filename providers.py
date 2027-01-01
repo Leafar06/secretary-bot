@@ -1,5 +1,6 @@
 from urllib.parse import urlsplit
 import math
+import re
 import httpx
 from storage import Settings
 
@@ -82,7 +83,42 @@ async def models(client, cfg):
     return sorted(i["id"] for i in items if isinstance(i, dict) and isinstance(i.get("id"), str))
 
 
-async def complete(client, cfg, messages, *, instruction):
+async def deepseek_balance(client, cfg):
+    if cfg.provider != "deepseek" or not cfg.key:
+        raise Problem("Подключите DeepSeek в разделе «Нейросеть».")
+    result = await call(client, BASES["deepseek"] + "/user/balance",
+                        auth=credentials("chat", cfg.key), timeout=10)
+    available, items = result.get("is_available"), result.get("balance_infos")
+    invalid = Problem("DeepSeek не вернул корректный баланс.")
+    if type(available) is not bool or not isinstance(items, list) or not 1 <= len(items) <= 2:
+        raise invalid
+    balances = {}
+    for item in items:
+        currency = item.get("currency") if isinstance(item, dict) else None
+        if currency not in ("CNY", "USD") or currency in balances:
+            raise invalid
+        amounts = {k: item.get(k) for k in ("total_balance", "topped_up_balance", "granted_balance")}
+        if any(not isinstance(v, str) or not re.fullmatch(r"-?[0-9]{1,12}(?:\.[0-9]{1,14})?", v)
+               for v in amounts.values()):
+            raise invalid
+        balances[currency] = amounts
+    return {"available": available, "balances": balances}
+
+
+def deepseek_tokens(usage):
+    def count(field, source=usage):
+        value = source.get(field) if isinstance(source, dict) else None
+        return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
+
+    prompt, completion = count("prompt_tokens"), count("completion_tokens")
+    cached = count("prompt_cache_hit_tokens")
+    if cached is None:
+        cached = count("cached_tokens", usage.get("prompt_tokens_details"))
+    return count("total_tokens"), (prompt, completion, cached, count("prompt_cache_miss_tokens"),
+                                   count("reasoning_tokens", usage.get("completion_tokens_details")))
+
+
+async def complete(client, cfg, messages, *, instruction, record):
     base, protocol = connection(cfg)
     auth = credentials(protocol, cfg.key)
     data = {"model": cfg.model}
@@ -100,6 +136,11 @@ async def complete(client, cfg, messages, *, instruction):
         else:
             data.update(temperature=cfg.temperature, max_tokens=cfg.max_tokens)
     result = await call(client, base + path, auth=auth, data=data, timeout=45)
+    usage = result.get("usage") or {}
+    if cfg.provider == "deepseek":
+        # Even an empty answer (e.g. a reasoning limit) can consume tokens.
+        tokens, details = deepseek_tokens(usage if isinstance(usage, dict) else {})
+        record(cfg, tokens, None, details)
     try:
         if protocol == "messages":
             answer = "\n".join(b["text"] for b in result["content"] if b.get("type") == "text")
@@ -110,12 +151,14 @@ async def complete(client, cfg, messages, *, instruction):
             answer = result["choices"][0]["message"]["content"]
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError()
-        usage = result.get("usage") or {}
+        if cfg.provider == "deepseek":
+            return answer.strip()
         tokens = int(usage.get("total_tokens") or
                      int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0))
         cost = float(usage["cost"]) if usage.get("cost") is not None else None
         if cost is not None and (not math.isfinite(cost) or cost < 0):
             cost = None
-        return answer.strip(), max(0, min(tokens, 2**63-1)), cost
+        record(cfg, max(0, min(tokens, 2**63-1)), cost)
+        return answer.strip()
     except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError):
         raise Problem("Провайдер не вернул текст. Проверьте модель и формат API.") from None

@@ -27,6 +27,13 @@ class AlertRules(BaseModel):
     stopped: bool = True
     unhealthy: bool = True
     missing: bool = True
+    restarts: bool = False
+    api: bool = False
+    balance_cny: float | None = Field(None, gt=0, le=100000, allow_inf_nan=False)
+    balance_usd: float | None = Field(None, gt=0, le=100000, allow_inf_nan=False)
+    updates: bool = False
+    backup: bool = False
+    reboot: bool = False
     recovery: bool = True
     delay: Literal[10, 30, 60, 180, 300] = 60
 
@@ -61,11 +68,17 @@ class Settings(BaseModel):
     protocol: Literal["chat", "messages", "responses"] = "chat"
     daily_requests: int = Field(0, ge=0, le=1000000)
 
-    def has_alert_rules(self):
+    def active_rules(self):
         r = self.alerts
-        server = self.admin_sources != "docker" and any(v is not None for v in (r.cpu, r.memory, r.disk))
-        docker = self.admin_sources != "server" and (r.stopped or r.unhealthy or r.missing)
-        return server or docker
+        active = {k for k in ("balance_cny","balance_usd","api","updates","backup") if getattr(r,k)}
+        if self.admin_sources != "docker":
+            active.update(k for k in ("cpu","memory","disk","reboot") if getattr(r,k))
+        if self.admin_sources != "server":
+            active.update(k for k in ("stopped","unhealthy","missing","restarts") if getattr(r,k))
+        return active
+
+    def has_alert_rules(self):
+        return bool(self.active_rules())
 
     def needs_telegram_proof(self, recent_code):
         return bool(self.owner or self.detached_owner) and not recent_code
@@ -102,6 +115,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS runtime (id INTEGER PRIMARY KEY, enabled INTEGER);
             CREATE TABLE IF NOT EXISTS usage (created TEXT, tokens INTEGER, cost REAL, model TEXT);
             CREATE INDEX IF NOT EXISTS usage_created ON usage(created);
+            CREATE TABLE IF NOT EXISTS deepseek_balance (
+                account BLOB, day TEXT, first BLOB, latest BLOB, PRIMARY KEY(account, day)
+            );
             CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, created TEXT, label TEXT, kind TEXT);
         """)
         row = self.db.execute("SELECT data FROM settings WHERE id=1").fetchone()
@@ -113,8 +129,12 @@ class Store:
             raw.setdefault("owner_prompt", raw["prompt"])
             raw.setdefault("secretary_prompt", raw["prompt"])
         self.settings = Settings.model_validate(raw)
-        if "provider" not in [r[1] for r in self.db.execute("PRAGMA table_info(usage)")]:
+        columns = {r[1] for r in self.db.execute("PRAGMA table_info(usage)")}
+        if "provider" not in columns:
             self.db.execute("ALTER TABLE usage ADD COLUMN provider TEXT DEFAULT 'openrouter'")
+        for field in ("prompt", "completion", "cached", "uncached", "reasoning"):
+            if field not in columns:
+                self.db.execute(f"ALTER TABLE usage ADD COLUMN {field} INTEGER")
 
     def save(self, settings, *, keep_digest=None):
         previous = self.settings.owner or self.settings.detached_owner
@@ -131,6 +151,7 @@ class Store:
             settings = settings.model_copy(update={"detached_owner": "" if settings.owner else previous})
         changed = any(getattr(settings, key) != getattr(self.settings, key)
                       for key in ("owner", "token", "admin_enabled", "admin_sources", "alerts"))
+        changed |= (settings.key,settings.provider) != (self.settings.key,self.settings.provider)
         data = self.cipher.encrypt(settings.model_dump_json().encode())
         with self.db:
             self.db.execute("REPLACE INTO settings VALUES (1,?)", (data,))
@@ -176,9 +197,9 @@ class Store:
         if not saved:
             return
         docker = settings.admin_sources != "server"
-        server = settings.admin_sources != "docker"
-        enabled = {k for k in ("cpu", "memory", "disk") if server and getattr(rules, k) is not None}
-        enabled.update(k for k in ("stopped", "unhealthy", "missing") if docker and getattr(rules, k))
+        enabled = settings.active_rules()
+        if (settings.key,settings.provider) != (self.settings.key,self.settings.provider):
+            enabled -= {"api","balance_cny","balance_usd"}
         self._write_alert_state({
             "known": saved["known"] if docker and rules.stopped else [],
             "active": {k: v for k, v in saved["active"].items() if v["rule"] in enabled},
@@ -247,10 +268,11 @@ class Store:
                             (datetime.now().isoformat(), label, kind))
             self.db.execute("DELETE FROM events WHERE id <= (SELECT max(id)-100 FROM events)")
 
-    def record(self, cfg, tokens, cost):
+    def record(self, cfg, tokens, cost, details=(None,) * 5):
         with self.db:
-            self.db.execute("INSERT INTO usage(created,tokens,cost,model,provider) VALUES(?,?,?,?,?)",
-                            (datetime.now().isoformat(), tokens, cost, cfg.model, cfg.provider))
+            self.db.execute("""INSERT INTO usage(created,tokens,cost,model,provider,
+                            prompt,completion,cached,uncached,reasoning) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                            (datetime.now().isoformat(), tokens, cost, cfg.model, cfg.provider, *details))
 
     def today(self):
         return self.db.execute("""SELECT count(*) AS requests,

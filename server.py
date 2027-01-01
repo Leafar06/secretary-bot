@@ -19,6 +19,8 @@ from storage import Store, Settings, PROMPT_FIELDS, AlertRules
 from alerts import AlertEngine, deliver
 from bot import Bot
 from dashboard import Overview, events, docker_snapshot
+from finance import Finance, account_id
+from operations import Operations, HostAction, Confirmation, Diagnosis
 from administrator import report
 from docker_actions import attach, bridge
 from presets import Template
@@ -79,13 +81,15 @@ def apply_settings(current, patch):
 
 def create_app(folder=DATA, transport=None):
     public = os.getenv("SECRETARY_PUBLIC_ORIGIN", "").rstrip("/").lower()
+    secured = bool(public or os.getenv("SECRETARY_SERVER")=="1" or os.getenv("SECRETARY_HOST")
+                   and os.getenv("SECRETARY_PREVIEW")!="1")
     if public and not re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?", public):
         raise ValueError("SECRETARY_PUBLIC_ORIGIN должен содержать HTTPS-адрес без пути.")
 
     @asynccontextmanager
     async def lifespan(app):
         store = Store(folder)
-        store.access.prepare_password()
+        store.access.prepare_password(server=secured)
         async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
             app.state.overview = Overview(folder)
             app.state.overview.sample()
@@ -100,9 +104,16 @@ def create_app(folder=DATA, transport=None):
             collector = asyncio.create_task(app.state.overview.collect())
             app.state.alerts = AlertEngine(app.state.bot)
             watcher = asyncio.create_task(app.state.alerts.run())
+            app.state.finance = Finance(store, client)
+            app.state.bot.finance = app.state.finance
+            app.state.operations = Operations()
+            balances = asyncio.create_task(app.state.finance.collect())
             try:
                 yield
             finally:
+                balances.cancel()
+                with suppress(asyncio.CancelledError):
+                    await balances
                 watcher.cancel()
                 with suppress(asyncio.CancelledError):
                     await watcher
@@ -183,6 +194,8 @@ def create_app(folder=DATA, transport=None):
 
     @app.post("/api/password")
     async def password(request: Request, data: PasswordChange):
+        if secured and data.password.strip().lower()=="password":
+            raise Problem("Задайте собственный пароль для этой установки.")
         if not data.password.strip():
             raise Problem("Пароль не может состоять из одних пробелов.")
         token = await app.state.bot.store.access.set_password(
@@ -216,7 +229,9 @@ def create_app(folder=DATA, transport=None):
         return {"ok": True}
 
     @app.get("/api/state")
-    async def state(request: Request, view: Literal["overview", "events", "monitor", "docker", "alerts"] | None = None):
+    async def state(request: Request, view: Literal["overview", "events", "monitor", "docker", "alerts", "finance",
+                                                   "maintenance", "updates"] | None = None,
+                    days: int = 7):
         bot = app.state.bot
         store = bot.store
         cfg = store.settings
@@ -225,6 +240,10 @@ def create_app(folder=DATA, transport=None):
             extra["overview"] = app.state.overview.snapshot(store.db)
         elif view == "events":
             extra["events"] = events(store.db, 100)
+        elif view == "finance":
+            extra["finance"] = app.state.finance.report(days)
+        elif view in ("maintenance", "updates"):
+            extra["host"] = app.state.operations.status()
         elif view == "monitor":
             extra["monitor"] = app.state.overview.system_snapshot()
         elif view == "docker":
@@ -241,7 +260,7 @@ def create_app(folder=DATA, transport=None):
                 "hasPassword": store.access.has_password(),
                 "initialPassword": store.access.initial_password(),
                 "recentCode": recent_code,
-                "telegramProofRequired": cfg.needs_telegram_proof(recent_code),
+                "telegramProofRequired": cfg.needs_telegram_proof(recent_code) or (secured and not recent_code),
                 "pairing": bot.pairing.public(store.access.digest(request.state.token)) if bot.pairing else None,
                 "hasKey": bool(cfg.key), "hasToken": bool(cfg.token),
                 "status": bot.status, "error": bot.error, "aiError": bot.ai_error,
@@ -258,6 +277,44 @@ def create_app(folder=DATA, transport=None):
         # A queued request may outlive the session checked by the middleware.
         if not app.state.bot.store.access.valid(request.state.token, request.state.origin):
             raise HTTPException(status_code=401, detail="Войдите в панель.")
+
+    def authorize_host(request, action):
+        check_session(request)
+        if action != "check" and not app.state.bot.store.access.recent_code(request.state.token):
+            raise HTTPException(403, "Для обслуживания войдите по одноразовому коду в течение последних пяти минут.")
+
+    @app.post("/api/host/prepare")
+    async def host_prepare(request: Request, data: HostAction):
+        authorize_host(request, data.action)
+        return app.state.operations.prepare(actor(request), data.action)
+
+    @app.post("/api/host/confirm")
+    async def host_confirm(request: Request, data: Confirmation):
+        check_session(request)
+        app.state.operations.confirm(actor(request), data.code, app.state.bot.store,
+                                     lambda action: authorize_host(request, action))
+        return {"ok": True}
+
+    @app.post("/api/admin/diagnose")
+    async def diagnose(request: Request, data: Diagnosis):
+        bot = app.state.bot
+        cfg = bot.store.settings
+        if not (cfg.admin_enabled and cfg.admin_ai and cfg.key):
+            raise Problem("Включите администратора, разбор с нейросетью и подключите API-ключ.")
+        def validate():
+            check_session(request)
+            if bot.store.access.contains_code(data.question):
+                raise Problem("Код входа нельзя отправлять нейросети. Введите его в форме авторизации.")
+
+        text = await bot.admin_answer(cfg, "all", data.question or "Проведи диагностику.", validate=validate)
+        check_session(request)
+        return {"text":text}
+
+    @app.post("/api/finance/refresh")
+    async def refresh_balance(request: Request):
+        await app.state.finance.refresh(lambda: check_session(request))
+        check_session(request)
+        return {"ok": True}
 
     @app.post("/api/docker/access")
     async def docker_access(request: Request, data: DockerPermission):
@@ -345,15 +402,20 @@ def create_app(folder=DATA, transport=None):
             if section == "telegram":
                 if bot.task:
                     raise Problem("Перед изменением токена или владельца остановите бота.")
-                if current.needs_telegram_proof(bot.store.access.recent_code(request.state.token)):
-                    raise HTTPException(status_code=403, detail="Для смены или отключения Telegram войдите заново по одноразовому коду.")
+                def verify_owner():
+                    check_session(request)
+                    recent = bot.store.access.recent_code(request.state.token)
+                    if current.needs_telegram_proof(recent) or (secured and not recent):
+                        raise HTTPException(status_code=403, detail="Для привязки или отключения Telegram войдите заново по одноразовому коду.")
+
+                verify_owner()
                 if patch != {"token": ""}:
                     name = cfg.owner_username.removeprefix("@")
                     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{20,}", cfg.token):
                         raise Problem("Проверьте токен бота.")
                     if not re.fullmatch(r"[a-zA-Z0-9_]{1,32}", name) or name.isdigit():
                         raise Problem("Укажите свой @username из настроек Telegram.")
-                    await bot.start(pair_token=cfg.token, owner_username=name,
+                    await bot.start(pair_token=cfg.token, owner_username=name, validate=verify_owner,
                                     session=bot.store.access.digest(request.state.token), origin=request.state.origin)
                     return {"ok": True}
                 cfg.username = cfg.owner = cfg.owner_username = ""
@@ -362,7 +424,13 @@ def create_app(folder=DATA, transport=None):
                 if not cfg.key and patch != {"key": ""}:
                     raise Problem("Введите API-ключ.")
                 bot.ai_error = ""
+                bot.api_failed = None
             bot.store.save(cfg, keep_digest=bot.store.access.digest(request.state.token))
+            if account_id(current) != account_id(cfg):
+                app.state.finance.error = ""
+                app.state.finance.observed = None
+                app.state.finance.available = None
+                app.state.finance.changed.set()
             if section in ("admin", "telegram"):
                 bot.docker.clear()
             bot.store.event({"telegram": "Telegram отключён", "ai": "Изменены настройки нейросети",

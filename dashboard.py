@@ -33,6 +33,8 @@ class Container(BaseModel):
     state: str
     status: str
     stats: Stats | None
+    restarts: int | None = Field(None, ge=0)
+    faults: dict[str, int] | None = None
 
 
 class Fleet(BaseModel):

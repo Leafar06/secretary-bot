@@ -7,6 +7,8 @@ import re
 import shutil
 import subprocess
 import time
+import threading
+import sys
 
 FOLDER = Path(__file__).resolve().parent / ".local" / "metrics"
 FIELDS = ("ID", "Names", "Image", "State", "Status")
@@ -64,6 +66,47 @@ def acquire(lock):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def fault_counts(text):
+    # Discard raw lines at the collector. Only fixed category names cross the boundary.
+    rules = [("timeout", r"timed? ?out|timeout"), ("memory", r"out of memory|oomkill"),
+             ("disk", r"no space left"), ("upstream", r"HTTP(?:/\d(?:\.\d)?)?[\" ]+5\d\d\b"),
+             ("error", r"\b(error|exception|fatal|panic)\b")]
+    counters = {}
+    for line in text.splitlines():
+        for name, pattern in rules:
+            if re.search(pattern, line, re.I):
+                counters[name] = counters.get(name, 0) + 1
+                break
+    return counters
+
+
+def recent_faults(prefix, cid):
+    with subprocess.Popen([*prefix, "logs", "--since", "15m", "--tail", "100", cid],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)) as proc:
+        timer = threading.Timer(2, proc.kill)
+        timer.start()
+        try:
+            data = proc.stdout.read(131073)
+            if len(data) > 131072:
+                proc.kill()
+                return None
+            if proc.wait() == 0:
+                return fault_counts(data.decode("utf-8", errors="replace"))
+        finally:
+            timer.cancel()
+
+
+def restart_window(history, cid, count, now):
+    samples = history.setdefault(cid, [])
+    if samples and (count < samples[-1][1] or now - samples[-1][0] > 600):
+        samples.clear()
+    samples.append((now, count))
+    while len(samples)>1 and samples[1][0] <= now-600:
+        samples.pop(0)
+    return count - samples[0][1]
+
+
 def run():
     if os.getenv("DOCKER_HOST"):
         raise SystemExit("Use a local Docker context.")
@@ -85,11 +128,13 @@ def run():
     prefix.extend(["--context", context])
     failures = missing = 0
     version = None
+    history, logs = {}, {}
+    server = "--server" in sys.argv
     while failures < 10 and missing < 3:
         start = time.monotonic()
         try:
             rows = listing(query("ps", "-a", "--no-trunc", "--format", FORMAT))
-            if not any(c["project"] == "secretary-preview" and c["service"] == "secretary"
+            if not server and not any(c["project"] == "secretary-preview" and c["service"] == "secretary"
                        and c["state"] in ("running", "restarting") for c in rows):
                 missing += 1
                 time.sleep(2)
@@ -100,7 +145,28 @@ def run():
             raw = query("stats", "--no-stream", "--format", "{{json .}}")
             stats = {record["ID"][:12]: measure(record)
                      for record in map(json.loads, raw.splitlines())}
+            ids = {r["id"] for r in rows}
+            for dead in (history.keys() | logs.keys()) - ids:
+                history.pop(dead,None)
+                logs.pop(dead,None)
+            if ids:
+                try:
+                    counts = query("container","inspect","--format","{{.Id}} {{.RestartCount}}",*sorted(ids))
+                    for line in counts.splitlines():
+                        cid, count = line.split()
+                        restart_window(history, cid[:12], int(count), start)
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    pass
+                cid = min(sorted(ids), key=lambda k:logs.get(k,(-1000,))[0])
+                if cid not in logs or start-logs[cid][0] >= 60:
+                    logs[cid] = (start, recent_faults(prefix, cid))
             for row in rows:
+                samples = history.get(row["id"])
+                if samples and samples[-1][0] == start:
+                    row["restarts"] = samples[-1][1] - samples[0][1]
+                stamp, faults = logs.get(row["id"], (0,None))
+                if start-stamp < 120:
+                    row["faults"] = faults
                 if row["state"] == "running":
                     row["stats"] = stats.get(row["id"])
             temp = FOLDER / "snapshot.tmp"

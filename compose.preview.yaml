@@ -5,10 +5,18 @@ services:
     environment:
       SECRETARY_PUBLIC_ORIGIN: ""
       SECRETARY_PREVIEW: "1"
+      SECRETARY_SERVER: "0"
       SECRETARY_METRICS: /metrics/snapshot.json
       SECRETARY_COMMAND: /run/secretary-request.json
+      SECRETARY_HOST: /metrics/host.json
+      SECRETARY_HOST_REQUEST: /run/secretary-host.request
     volumes:
       - ./.local/metrics:/metrics:ro
+      - type: bind
+        source: ./.local/host.request
+        target: /run/secretary-host.request
+        bind:
+          create_host_path: false
       - type: bind
         source: ./.local/request.json
         target: /run/secretary-request.json
