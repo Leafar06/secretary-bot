@@ -2348,6 +2348,126 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Корень", str(turns[6:]))
         self.assertEqual(len(turns),8)
 
+    async def test_reply_partial_delivery_does_not_save_unsent_text(self):
+        from backend.providers import Problem
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        bot = self.app.state.bot
+        await self.telegram("Старый вопрос")
+        self.model_answer = "x" * 4000 + "недоставленный текст"
+        original = bot.tg
+
+        async def fail_last(token, method, **data):
+            if method == "sendMessage" and "недоставленный" in data["text"]:
+                raise Problem("Ошибка доставки")
+            return await original(token, method, **data)
+
+        with patch.object(bot, "tg", fail_last):
+            with self.assertRaises(Problem):
+                await self.telegram("Длинный ответ")
+            with self.assertRaises(Problem):
+                await self.group("@test_bot Длинный ответ")
+        self.assertEqual(len(self.messages), 3)
+        self.assertEqual(bot.store.context("private:123", 0), [["Старый вопрос", "ответ"]])
+        self.assertFalse(bot.store.context("group:-1001:42", 3))
+        self.model_answer = "готово"
+        await self.telegram("Ещё")
+        await self.group("Ещё", reply=3)
+        self.assertNotIn("недоставленный", str(self.requests[-2:]))
+
+    async def test_reply_complete_multipart_keeps_each_group_anchor(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        self.model_answer = "a" * 4000 + "конец"
+        await self.group("@test_bot вопрос")
+        self.assertEqual(len(self.messages), 2)
+        for anchor in (1, 2):
+            self.assertEqual(self.app.state.bot.store.context("group:-1001:42", anchor),
+                             [["вопрос", self.model_answer]])
+
+    async def test_reply_oversize_pair_preserves_previous_context(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        await self.post("context/settings", context_chars=500)
+        bot = self.app.state.bot
+        await self.telegram("Первый")
+        await self.group("@test_bot Первый")
+        await bot.business_message(self.incoming("Первый"))
+        self.model_answer = "я" * 501
+        await self.telegram("Второй")
+        await self.group("Второй", reply=2)
+        await bot.business_message(self.incoming("Второй"))
+        for channel, anchor in (("private:123", 0), ("group:-1001:42", 5), ("business:123:456", 0)):
+            self.assertEqual(bot.store.context(channel, anchor), [["Первый", "ответ"]])
+        self.model_answer = "до лимита"
+        await self.telegram("z" * 501)
+        await self.telegram("Третий")
+        self.assertEqual([m["content"] for m in self.requests[-1]["messages"][1:]],
+                         ["Первый", "ответ", "Третий"])
+        self.model_answer = "x" * 499
+        await self.telegram("Q")
+        self.assertEqual(bot.store.context("private:123", 0), [["Q", self.model_answer]])
+
+    async def test_reply_reset_only_affects_pending_target(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        bot = self.app.state.bot
+        original = bot.tg
+
+        async def clear_during_send(token, method, **data):
+            if method == "sendMessage":
+                await self.post("context/clear", target=target)
+            return await original(token, method, **data)
+
+        with patch.object(bot, "tg", clear_during_send):
+            for target in ("group", "private:456"):
+                await self.telegram("привет")
+            self.assertEqual(len(bot.store.context("private:123", 0)), 2)
+            for target in ("private:123", "private", "all"):
+                await self.telegram("забыть")
+                self.assertFalse(bot.store.context("private:123", 0))
+            target = "group:-1001:41"
+            await self.group("@test_bot соседняя тема")
+            self.assertTrue(bot.store.context("group:-1001:42", len(self.messages)))
+            target = "group"
+            await self.group("@test_bot забыть")
+            self.assertFalse(bot.store.context("group:-1001:42", len(self.messages)))
+            target = "business:999"
+            await bot.business_message(self.incoming("сохранить"))
+            self.assertTrue(bot.store.context("business:123:456", 0))
+            target = "business:456"
+            await bot.business_message(self.incoming("забыть"))
+            self.assertFalse(bot.store.context("business:123:456", 0))
+
+    async def test_reply_secretary_slash_posts_are_content_only(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        bot = self.app.state.bot
+        await bot.business_message(self.incoming("/login"))
+        await bot.business_message(self.incoming("/clear"))
+        self.assertFalse(self.messages or self.requests)
+        await bot.business_message(self.incoming("/login опубликовано", forward_origin={"type":"channel"}))
+        await bot.business_message(self.incoming("", caption="/clear заметка", forward_from_chat={"type":"channel"}))
+        self.assertEqual(len(self.requests), 2)
+        for req, text in zip(self.requests, ["/login опубликовано", "/clear заметка"]):
+            self.assertIn(text, req["messages"][-1]["content"])
+            self.assertIn("публикаци", req["messages"][-1]["content"])
+        self.assertIsNone(self.access.telegram_code)
+        self.assertEqual(len(bot.store.context("business:123:456", 0)), 2)
+
+    async def test_reply_empty_ask_gives_usage_without_model_or_memory(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        await self.telegram("/ask   ", user=456)
+        await self.group("/ask")
+        await self.group("/ask@another_bot")
+        await self.group("/ask@test_bot")
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("/ask ", self.messages[0]["text"])
+        self.assertIn("/ask@test_bot ", self.messages[1]["text"])
+        self.assertEqual(self.messages[1]["reply_parameters"]["message_id"], 777)
+        self.assertFalse(self.requests or self.app.state.bot.store.channels())
+
     async def test_private_context(self):
         self.linked_owner()
         await self.post("settings/ai",key="secret-key",context=2)

@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from typing import Literal
 from pathlib import Path
+from weakref import WeakValueDictionary
 import sqlite3
 import json
 import time
@@ -100,6 +101,10 @@ class Settings(MemoryLimits):
         return f"Твоё имя — {self.name}.\n{prompt}"
 
 
+class ContextVersion:
+    """Shared by pending replies in one channel until that context is reset."""
+
+
 class Store:
     def __init__(self, folder: Path):
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -111,7 +116,8 @@ class Store:
         self.db = sqlite3.connect(folder / "bot.db")
         self.db.row_factory = sqlite3.Row
         self.access = OwnerAccess(self.db, self.cipher)
-        self.context_version = 0
+        # Pending sends hold the only strong references, so idle chats need no bookkeeping.
+        self._context_versions = WeakValueDictionary()
         self.alert_revision = 0
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS context_cache (
@@ -199,7 +205,6 @@ class Store:
                     or bool(settings.key) != bool(self.settings.key)
                     or bool(settings.context) != bool(self.settings.context)):
                 self._clear_context(None)
-                self.context_version += 1
             elif any(getattr(settings, k) != getattr(self.settings, k) for k in MemoryLimits.model_fields):
                 self._expire(self.settings)
                 self._expire(settings)
@@ -209,7 +214,13 @@ class Store:
                         limited = self._limit(pairs, settings)
                         if len(limited) != len(pairs):
                             self._write_pairs(channel, anchor, limited)
-                self.context_version += 1
+                if settings.context != self.settings.context or settings.context_chars != self.settings.context_chars:
+                    self._context_versions.clear()
+                else:
+                    for kind in ("private", "group", "business"):
+                        field = kind + "_hours"
+                        if getattr(settings, field) != getattr(self.settings, field):
+                            self._invalidate_context(kind)
         self.settings = settings
         if changed:
             self.alert_revision += 1
@@ -283,7 +294,6 @@ class Store:
                 value = self.cipher.encrypt(prompt.encode()) if prompt else None
                 self.db.execute("UPDATE secretary_contacts SET prompt=? WHERE uid=?", (value, uid))
                 self._clear_context(f"business:{self.settings.owner}:{uid}")
-            self.context_version += 1
         return True
 
     def instruction_for(self, channel):
@@ -297,9 +307,13 @@ class Store:
         remaining = cfg.context_chars
         keep = []
         for question, answer in reversed(pairs):
-            remaining -= len(question) + len(answer)
-            if remaining < 0 or len(keep) >= cfg.context:
+            size = len(question) + len(answer)
+            # A turn that cannot fit even on its own must not evict the whole conversation.
+            if size > cfg.context_chars:
+                continue
+            if size > remaining or len(keep) >= cfg.context:
                 break
+            remaining -= size
             keep.append([question, answer])
         return keep[::-1]
 
@@ -371,7 +385,21 @@ class Store:
         self.db.execute("""INSERT INTO context_resets VALUES (?,?) ON CONFLICT(channel)
             DO UPDATE SET cleared_at=max(cleared_at,excluded.cleared_at)""", (scope, cutoff))
 
+    def context_version(self, channel):
+        return self._context_versions.setdefault(channel, ContextVersion())
+
+    def _invalidate_context(self, scope):
+        if scope is None:
+            self._context_versions.clear()
+        elif scope in ("private", "group", "business"):
+            for channel in list(self._context_versions):
+                if channel.startswith(scope + ":"):
+                    self._context_versions.pop(channel, None)
+        else:
+            self._context_versions.pop(scope, None)
+
     def _clear_context(self, channel):
+        self._invalidate_context(channel)
         # Reset both the local cache and Telegram's fallback quotes in the caller's transaction.
         if channel is None:
             self.db.execute("DELETE FROM context_cache")
@@ -388,7 +416,6 @@ class Store:
     def forget(self, channel=None):
         with self.db:
             self._clear_context(channel)
-        self.context_version += 1
 
     def event(self, label, kind="info"):
         with self.db:

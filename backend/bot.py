@@ -241,8 +241,10 @@ class Bot:
                 self.secretary_error = "Telegram не дал отметить сообщение прочитанным."
         text = (message.get("text") or message.get("caption") or "").strip()
         voice = message.get("voice")
-        if not conn.can_reply or (not text and not voice) or text.startswith("/"):
+        post = media.channel_post(message)
+        if not conn.can_reply or (not text and not voice) or (text.startswith("/") and not post):
             return
+
         def permitted():
             # The panel can refresh Telegram permissions while a message is in flight.
             return cfg is self.store.settings and conn is self.secretary and not self.pairing
@@ -251,9 +253,9 @@ class Bot:
             return
         self.store.note_contact(sender)
         channel = f"business:{cfg.owner}:{uid}"
-        if text and media.channel_post(message):
+        if text and post:
             text = media.post_request(text, "Ответь собеседнику по поводу присланной публикации.")
-        version = self.store.context_version
+        version = self.store.context_version(channel)
         answer, pairs = await self.reply(channel, 0, text, voice=voice, permitted=permitted)
         if not answer or not permitted():
             return
@@ -265,7 +267,7 @@ class Bot:
         except Problem:
             self.secretary_error = "Telegram отклонил ответ. Проверьте доступ к чату и право отвечать."
             return
-        if pairs and conn is self.secretary and version == self.store.context_version:
+        if pairs and conn is self.secretary and version is self.store.context_version(channel):
             self.store.remember(channel, 0, pairs)
 
     async def reply(self, channel, anchor, text, quoted="", quoted_at=0, *, voice=None, sender_id=None, permitted=None):
@@ -646,7 +648,7 @@ class Bot:
             text = media.post_request(text)
         channel = f"private:{uid}" if private else f"group:{chat['id']}:{thread or 0}"
         pairs = []
-        context_version = self.store.context_version
+        version = self.store.context_version(channel)
         if command in PROMPT_COMMANDS:
             answer = await self.edit_prompt(command, argument)
         elif command == "/start":
@@ -680,6 +682,9 @@ class Bot:
             answer = "Контекст этой темы очищен." if thread else "Контекст этого чата очищен."
         elif command and command != "/ask":
             return
+        elif command == "/ask" and not text:
+            suffix = "" if private else f"@{cfg.username}"
+            answer = f"Добавьте вопрос после команды. Например, /ask{suffix} Почему небо голубое?"
         elif not text and private and not voice:
             if not any(k in message for k in ("photo", "document", "voice", "video", "sticker", "audio")):
                 return
@@ -691,6 +696,7 @@ class Bot:
                 answer, pairs = await self.reply(channel, anchor, text, quoted, original.get("date", 0),
                                                  voice=voice, sender_id=uid)
         parts = chunks(answer, markdown=bool(pairs))
+        anchors = []
         for i, part in enumerate(parts):
             extra = reply_options.copy()
             if command in PROMPT_COMMANDS:
@@ -704,9 +710,17 @@ class Bot:
                 elif command in ("/save", "/cancel"):
                     extra["reply_markup"] = {"remove_keyboard": True}
             sent = await self.send_chunk(cfg.token, *part, chat_id=chat["id"], **extra)
-            if (pairs and context_version == self.store.context_version
-                    and (private or sent.get("message_id"))):
-                self.store.remember(channel, 0 if private else sent["message_id"], pairs)
+            if pairs and not private and sent.get("message_id"):
+                anchors.append(sent["message_id"])
+
+        # Commit a whole turn only after Telegram accepted every part. In groups
+        # each successfully sent part can be used to continue the same branch.
+        if pairs and version is self.store.context_version(channel):
+            if private:
+                self.store.remember(channel, 0, pairs)
+            else:
+                for message_id in anchors:
+                    self.store.remember(channel, message_id, pairs)
 
     async def poll(self, token):
         offset = 0
