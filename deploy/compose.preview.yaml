@@ -1,6 +1,10 @@
 name: secretary-preview
 services:
-  secretary:
+  frontend:
+    restart: "no"
+  telegram:
+    restart: "no"
+  backend:
     restart: "no"
     environment:
       SECRETARY_PUBLIC_ORIGIN: ""

@@ -1,6 +1,6 @@
 # Ubuntu only. Use with compose.yaml and the agent-generated release file.
 services:
-  secretary:
+  backend:
     environment:
       SECRETARY_HOST: /metrics/host.json
       SECRETARY_HOST_REQUEST: /run/secretary-host.request

@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 import os
 from pathlib import Path
 import re
@@ -18,6 +18,7 @@ from backend.auth import SESSION_TTL, Throttled
 from backend.storage import Store, Settings, PROMPT_FIELDS, AlertRules, MemoryLimits
 from backend.alerts import AlertEngine, deliver
 from backend.bot import Bot
+from backend.telegram_service import SOCKET
 from backend.dashboard import Overview, events, docker_snapshot
 from backend.finance import Finance, account_id
 from backend.operations import Operations, HostAction, Confirmation, Diagnosis
@@ -94,6 +95,8 @@ def apply_settings(current, patch):
 
 
 def create_app(folder=DATA, transport=None):
+    api_only = os.getenv("SECRETARY_API_ONLY") == "1"
+    use_worker = os.getenv("SECRETARY_TELEGRAM_WORKER") == "1"
     public = os.getenv("SECRETARY_PUBLIC_ORIGIN", "").rstrip("/").lower()
     secured = bool(public or os.getenv("SECRETARY_SERVER")=="1" or os.getenv("SECRETARY_HOST")
                    and os.getenv("SECRETARY_PREVIEW")!="1")
@@ -104,23 +107,25 @@ def create_app(folder=DATA, transport=None):
     async def lifespan(app):
         store = Store(folder)
         store.access.prepare_password(server=secured)
-        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+        async with AsyncExitStack() as stack:
+            client = await stack.enter_async_context(httpx.AsyncClient(transport=transport, trust_env=False))
+            telegram = None
+            if use_worker:
+                telegram = await stack.enter_async_context(httpx.AsyncClient(
+                    base_url="http://telegram", transport=httpx.AsyncHTTPTransport(uds=SOCKET), trust_env=False))
             app.state.overview = Overview(folder)
             app.state.overview.sample()
-            app.state.bot = Bot(store, client, app.state.overview)
+            app.state.bot = Bot(store, client, app.state.overview, telegram=telegram)
             app.state.control = asyncio.Lock()
             store.event("Панель управления запущена", "ok")
-            if store.running() and store.settings.owner and store.settings.token:
-                try:
-                    await app.state.bot.start()
-                except Problem as exc:
-                    app.state.bot.error = str(exc)
             collector = asyncio.create_task(app.state.overview.collect())
             app.state.alerts = AlertEngine(app.state.bot)
             watcher = asyncio.create_task(app.state.alerts.run())
             app.state.finance = Finance(store, client)
             app.state.bot.finance = app.state.finance
             app.state.operations = Operations()
+            app.state.bot.resume()
+
             async def expire_history():
                 while True:
                     await asyncio.sleep(300)
@@ -248,7 +253,16 @@ def create_app(folder=DATA, transport=None):
     @app.get("/health")
     async def health():
         app.state.bot.store.db.execute("SELECT 1 FROM settings LIMIT 1").fetchone()
-        if not (STATIC / "index.html").is_file():
+        # Check the local transport only. Telegram and model outages must not block the UI.
+        worker = app.state.bot.telegram
+        if worker is not None:
+            try:
+                response = await worker.get("/health", timeout=1.5)
+                if not response.is_success or response.json() != {"ok": True}:
+                    return JSONResponse({"ok": False}, 503)
+            except (httpx.HTTPError, ValueError):
+                return JSONResponse({"ok": False}, 503)
+        if not api_only and not (STATIC / "index.html").is_file():
             return JSONResponse({"ok": False}, 503)
         return {"ok": True}
 
@@ -617,7 +631,8 @@ def create_app(folder=DATA, transport=None):
                 await bot.stop()
         return {"ok": True}
 
-    app.mount("/", StaticFiles(directory=STATIC, html=True, check_dir=False))
+    if not api_only:
+        app.mount("/", StaticFiles(directory=STATIC, html=True, check_dir=False))
     return app
 
 

@@ -1,12 +1,11 @@
 """Telegram content is data, never a source of bot commands."""
 import asyncio
-import re
 
 import httpx
 
 from backend.providers import BASES, Problem, credentials
+from backend.telegram_service import FILE_PATH, MAX_BYTES
 
-MAX_BYTES = 8 * 1024 * 1024
 MAX_SECONDS = 120
 ASR_URL = BASES["deepseek"] + "/v1/tools/asr"
 DISABLED = "Сейчас я не отвечаю на голосовые сообщения. Напишите, пожалуйста, текстом."
@@ -120,13 +119,20 @@ async def download(bot, token, voice):
         raise VoiceError(FAILED)
     info = await bot.tg(token, "getFile", file_id=file_id)
     path = info.get("file_path") if isinstance(info, dict) else None
-    if not isinstance(path, str) or not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.[a-zA-Z0-9]+", path):
+    if not isinstance(path, str) or not FILE_PATH.fullmatch(path):
         raise VoiceError(FAILED)
     check_size(info.get("file_size"))
-    url = f"https://api.telegram.org/file/bot{token}/{path}"
+    if bot.telegram is not None:
+        stream = bot.telegram.stream("POST", "/file", json={"path":path},
+                                     headers={"Authorization": f"Bearer {token}"}, timeout=20)
+    else:
+        url = f"https://api.telegram.org/file/bot{token}/{path}"
+        stream = bot.client.stream("GET", url, follow_redirects=False, timeout=15,
+                                   headers={"Accept-Encoding":"identity"})
     audio = bytearray()
-    async with bot.client.stream("GET", url, follow_redirects=False, timeout=15,
-                                 headers={"Accept-Encoding":"identity"}) as response:
+    async with stream as response:
+        if response.status_code == 413:
+            raise VoiceError(TOO_LARGE)
         if not response.is_success or response.headers.get("content-encoding", "identity") != "identity":
             raise VoiceError(FAILED)
         async for chunk in response.aiter_bytes(65536):

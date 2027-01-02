@@ -10,7 +10,7 @@ fi
 case "$here" in
   *[!a-zA-Z0-9_./-]*) echo "Use a simple absolute path without spaces." >&2; exit 1 ;;
 esac
-for item in "$here" "$here/.git" "$here/scripts" "$here/scripts/host_agent.py" "$here/scripts/monitor.py" "$here/compose.yaml" "$here/deploy" "$here/deploy/compose.host.yaml"; do
+for item in "$here" "$here/.git" "$here/scripts" "$here/scripts/host_agent.py" "$here/scripts/monitor.py" "$here/compose.yaml" "$here/deploy" "$here/deploy/compose.host.yaml" "$here/deploy/compose.legacy.yaml"; do
     if [ "$(stat -c %u "$item")" != 0 ] || [ -L "$item" ] || [ -n "$(find "$item" -maxdepth 0 -perm /022 -print)" ]; then
         echo "Expected root-owned deployment files, writable only by root." >&2
         exit 1

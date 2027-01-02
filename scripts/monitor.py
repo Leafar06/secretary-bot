@@ -134,7 +134,7 @@ def run():
         start = time.monotonic()
         try:
             rows = listing(query("ps", "-a", "--no-trunc", "--format", FORMAT))
-            if not server and not any(c["project"] == "secretary-preview" and c["service"] == "secretary"
+            if not server and not any(c["project"] == "secretary-preview" and c["service"] in ("backend", "secretary")
                        and c["state"] in ("running", "restarting") for c in rows):
                 missing += 1
                 time.sleep(2)

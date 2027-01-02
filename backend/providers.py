@@ -19,6 +19,10 @@ class Problem(Exception):
     pass
 
 
+class TemporaryProblem(Problem):
+    """Transport failure or temporary upstream outage during startup."""
+
+
 class BadRequest(Problem):
     """The service explicitly rejected the request before accepting it."""
 
@@ -31,7 +35,8 @@ async def call(client, url, *, key=None, auth=None, data=None, timeout=20):
         if response.status_code == 400:
             raise BadRequest("Ошибка сервиса (400).")
         if not response.is_success:
-            raise Problem({
+            failure = TemporaryProblem if response.status_code >= 500 or response.status_code in (408,429) else Problem
+            raise failure({
                 401: "Проверьте ключ или токен.", 402: "Недостаточно средств на балансе.",
                 403: "Доступ запрещён.", 404: "Проверьте токен или доступность модели.",
                 409: "Этот бот уже запущен в другом месте или использует webhook.",
@@ -41,8 +46,10 @@ async def call(client, url, *, key=None, auth=None, data=None, timeout=20):
         if not isinstance(result, dict) or result.get("error") or result.get("ok") is False:
             raise Problem("Сервис отклонил запрос. Проверьте настройки.")
         return result
-    except (httpx.HTTPError, ValueError, UnicodeError):
-        raise Problem("Нет ответа от сервиса. Проверьте интернет и настройки.") from None
+    except httpx.HTTPError:
+        raise TemporaryProblem("Нет ответа от сервиса. Проверьте интернет и настройки.") from None
+    except ValueError:
+        raise Problem("Сервис вернул некорректный ответ.") from None
 
 
 

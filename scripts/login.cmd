@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0.."
-docker compose exec -T secretary python auth.py
+docker compose exec -T backend python auth.py
 if errorlevel 1 (
     echo Start Docker Desktop and run scripts/start.cmd first.
     pause

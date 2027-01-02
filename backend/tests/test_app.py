@@ -1085,7 +1085,12 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(execute(no_cli,roster,job | change),"denied")
         def inspect(*args):
             self.assertEqual(args[1],"inspect")
-            return cid+"\t/worker\trunning\told\tdev\tweb"
+            return cid+"\t/worker\trunning\told\tdev\tweb\t"
+        for suffix in ("true", None):
+            def unsafe(*args, **kwargs):
+                row = inspect(*args)
+                return row + suffix if suffix else row.rstrip("\t")
+            self.assertEqual(execute(unsafe,roster,job),"unverified")
         self.assertEqual(execute(inspect,roster,job | {"created":time.time()-20}),"expired")
         self.assertEqual(execute(inspect,roster,job | {"state":"exited"}),"changed")
 

@@ -25,10 +25,12 @@ class LayoutTests(unittest.TestCase):
                 patch.object(host_agent.subprocess, "run") as command, \
                 patch.object(host_agent, "switch", return_value="updated"):
             self.assertEqual(host_agent.deploy(current, target), "updated")
-            build = command.call_args.args[0]
-            self.assertEqual(build[:2], ("docker", "build"))
-            self.assertEqual(build[build.index("-f")+1], "backend/Dockerfile")
-            self.assertEqual(build[-1], "-")
+            builds = [call.args[0] for call in command.call_args_list if call.args[0][:2] == ("docker", "build")]
+            self.assertEqual({build[build.index("--target")+1] for build in builds}, {"api","web","telegram"})
+            for build in builds:
+                self.assertEqual(build[build.index("-f")+1], "backend/Dockerfile")
+                self.assertIn(target,build[build.index("-t")+1])
+                self.assertEqual(build[-1], "-")
 
 
 class PanelTests(unittest.IsolatedAsyncioTestCase):

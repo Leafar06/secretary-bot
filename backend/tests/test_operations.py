@@ -83,7 +83,8 @@ class Operations(unittest.TestCase):
             stop.assert_not_called()
             run.assert_not_called()
             new=old | dict(revision="b"*40,image="new",volume="copy")
-            run.side_effect=["container-id","old_data image-id","image-id","","container-id","healthy"]
+            run.side_effect=["container-id","old_data image-id","image-id","","container-id","healthy",
+                             "container-id","copy new-image-id","new-image-id"]
             with patch.object(agent,"backup"):
                 self.assertEqual(agent.switch(old,new),"updated")
             self.assertEqual(agent.read(agent.ROOT/"previous.json"),old)

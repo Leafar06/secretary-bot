@@ -1,34 +1,83 @@
 name: secretary-bot
+
+x-common: &common
+  labels:
+    io.secretary-bot.protected: "true"
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+  logging:
+    options:
+      max-size: "5m"
+      max-file: "3"
+
+x-health: &health
+  interval: 20s
+  timeout: 5s
+  retries: 3
+  start_period: 15s
+  start_interval: 2s
+
 services:
-  secretary:
+  frontend:
+    <<: *common
     build:
       context: .
       dockerfile: backend/Dockerfile
-      target: runtime
-    restart: unless-stopped
+      target: web
+    depends_on:
+      backend:
+        condition: service_healthy
     ports:
-      - "127.0.0.1:8765:8765"
-    environment:
-      TZ: ${SECRETARY_TZ}
-      SECRETARY_PUBLIC_ORIGIN: ${SECRETARY_PUBLIC_ORIGIN}
-    volumes:
-      - data:/data
-    read_only: true
+      - "127.0.0.1:8765:8080"
     tmpfs:
       - /tmp:size=16m,mode=1777
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
+      - /config:size=1m,uid=10001,gid=10001
+      - /data:size=1m,uid=10001,gid=10001
     healthcheck:
+      <<: *health
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ && wget -q -O /dev/null --header='Host: 127.0.0.1:8765' http://127.0.0.1:8080/health"]
+
+  backend:
+    <<: *common
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: api
+    depends_on:
+      telegram:
+        condition: service_healthy
+    environment:
+      TZ: ${SECRETARY_TZ:-Europe/Samara}
+      SECRETARY_PUBLIC_ORIGIN: ${SECRETARY_PUBLIC_ORIGIN:-}
+      SECRETARY_TELEGRAM_WORKER: "1"
+      SECRETARY_API_ONLY: "1"
+    volumes:
+      - data:/data
+      - telegram-ipc:/ipc:ro
+    healthcheck:
+      <<: *health
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/health', timeout=3).close()"]
-      interval: 20s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-      start_interval: 2s
-    logging:
-      options:
-        max-size: "5m"
-        max-file: "3"
+
+  telegram:
+    <<: *common
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: telegram
+    networks: [telegram]
+    volumes:
+      - telegram-ipc:/ipc
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import httpx; c=httpx.Client(transport=httpx.HTTPTransport(uds='/ipc/private/telegram.sock')); c.get('http://telegram/health',timeout=3).raise_for_status()"]
+
 volumes:
   data:
+  telegram-ipc:
+
+networks:
+  telegram:

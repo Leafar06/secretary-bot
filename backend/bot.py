@@ -7,8 +7,9 @@ import time
 
 import re
 
-from backend.providers import BadRequest, Problem, call, complete
+from backend.providers import BadRequest, Problem, TemporaryProblem, call, complete
 from backend.telegram_text import chunks
+from backend.telegram_service import UPDATES
 from backend.presets import Presets, Template
 from pydantic import ValidationError
 
@@ -26,7 +27,6 @@ PROMPT_TARGETS = {
 }
 PROMPT_COMMANDS = set(PROMPT_TARGETS) | {"/append", "/save", "/cancel", "/presets", "/preset", "/keep"}
 OWNER_COMMANDS = PROMPT_COMMANDS | {"/login", "/logout"} | set(administrator.COMMANDS) | set(docker_actions.COMMANDS)
-UPDATES = ["message", "business_connection", "business_message"]
 # Only an original, manual message may authorize a privileged operation.
 FORWARDED = frozenset({
     "forward_origin", "forward_from", "forward_from_chat", "forward_sender_name", "forward_date",
@@ -138,7 +138,8 @@ class Pairing:
 
 
 class Bot:
-    def __init__(self, store: Store, client, overview):
+    def __init__(self, store: Store, client, overview, *, telegram=None):
+        self.telegram = telegram
         self.store = store
         self.overview = overview
         self.docker = docker_actions.DockerActions(self)
@@ -159,8 +160,11 @@ class Bot:
         self.pairing: Pairing | None = None
 
     async def tg(self, token, method, **data):
-        response = await call(self.client, f"https://api.telegram.org/bot{token}/{method}",
-                              data=data, timeout=40)
+        if self.telegram is not None:
+            response = await call(self.telegram, f"/bot/{method}", key=token, data=data, timeout=45)
+        else:
+            response = await call(self.client, f"https://api.telegram.org/bot{token}/{method}",
+                                  data=data, timeout=40)
         if "result" not in response:
             raise Problem("Неожиданный ответ Telegram.")
         return response["result"]
@@ -756,19 +760,44 @@ class Bot:
                 self.status, self.error = "retry", message
                 await asyncio.sleep(8)
 
-    async def start(self, *, pair_token=None, owner_username=None, session=None, origin=None, validate=None):
-        if self.task:
-            return
+    def resume(self):
+        # Only a previously enabled, confirmed bot may resume without a panel session.
         cfg = self.store.settings
-        if not pair_token and (not cfg.token or not cfg.owner):
-            raise Problem("Сначала привяжите свой аккаунт Telegram.")
-        token = pair_token or cfg.token
+        if not self.task and self.store.running() and cfg.owner and cfg.token:
+            self.status = "retry"
+            self.task = asyncio.create_task(self._resume(cfg))
+
+    async def _resume(self, cfg):
+        delay = 2
+        while True:
+            try:
+                await self._check_start(cfg, cfg.token)
+                break
+            except TemporaryProblem as exc:
+                if self.error != str(exc):
+                    self.store.event(str(exc), "error")
+                self.error = str(exc)
+                await asyncio.sleep(delay)
+                delay = min(60, delay * 2)
+            except Problem as exc:
+                self.status, self.error = "off", str(exc)
+                self.store.event(self.error, "error")
+                self.task = None
+                return
+        self.status, self.error = "on", ""
+        self.store.event("Бот запущен в Telegram", "ok")
+        await self.poll(cfg.token)
+
+    async def _check_start(self, cfg, token, *, pairing=False, validate=None):
         bot_name = await self.identify(token)
-        if (await self.tg(token, "getWebhookInfo")).get("url"):
+        webhook = await self.tg(token, "getWebhookInfo")
+        if not isinstance(webhook, dict):
+            raise Problem("Неожиданный ответ Telegram.")
+        if webhook.get("url"):
             raise Problem("У бота уже настроен webhook. Используйте отдельного бота для теста.")
         if validate:
             validate()
-        if not pair_token:
+        if not pairing:
             # Settings can change while Telegram verifies the bot.
             async with self.lock:
                 if validate:
@@ -778,6 +807,16 @@ class Bot:
                     raise Problem("Привязка Telegram изменилась. Повторите запуск.")
                 if current.username != bot_name:
                     self.store.save(current.model_copy(update={"username": bot_name}))
+        return bot_name
+
+    async def start(self, *, pair_token=None, owner_username=None, session=None, origin=None, validate=None):
+        if self.task:
+            return
+        cfg = self.store.settings
+        if not pair_token and (not cfg.token or not cfg.owner):
+            raise Problem("Сначала привяжите свой аккаунт Telegram.")
+        token = pair_token or cfg.token
+        bot_name = await self._check_start(cfg, token, pairing=bool(pair_token), validate=validate)
         if pair_token:
             if not session or not self.store.access.valid_session(session, origin):
                 raise Problem("Сеанс завершён. Войдите заново.")

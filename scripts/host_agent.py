@@ -19,6 +19,9 @@ STATUS = LOCAL / "metrics" / "host.json"
 REQUEST = LOCAL / "host.request"
 COMPOSE = ("docker","compose","-p","secretary-bot","-f","compose.yaml","-f","deploy/compose.host.yaml",
            "-f",str(ROOT / "live.json"))
+TARGETS = {"backend":"api", "telegram":"telegram", "frontend":"web"}
+LEGACY = ("docker","compose","-p","secretary-bot","--project-directory",".","-f","deploy/compose.legacy.yaml",
+          "-f",str(ROOT / "live.json"))
 CWD = dict(cwd=PROJECT, stderr=subprocess.DEVNULL, check=True,
            creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
 
@@ -138,23 +141,47 @@ def allowed(job, state):
     return action in ("packages","reboot") and target is None
 
 
+def release_images(sha):
+    return {service: f"secretary-managed-{service}:{sha}" for service in TARGETS}
+
+
 def compose_file(release):
-    return {"services":{"secretary":{"image":release["image"]}},
+    images = release["images"] if "images" in release else {"secretary":release["image"]}
+    return {"services":{name:{"image":tag} for name,tag in images.items()},
             "volumes":{"data":{"external":True,"name":release["volume"]}}}
 
 
+def layout(release):
+    if "images" in release:
+        if set(release["images"]) != set(TARGETS):
+            raise ValueError("Incomplete release")
+        return COMPOSE, tuple(TARGETS)
+    return LEGACY, ("secretary",)
+
+
 def activate(release):
-    write(ROOT/"live.json",compose_file(release))
-    run(*COMPOSE,"up","-d","--no-deps","--no-build","--pull","never","--force-recreate",
-        "--wait","--wait-timeout","100","secretary",timeout=160)
-    cid = run(*COMPOSE,"ps","-q","secretary")
-    if not cid or run("docker","inspect","--format","{{.State.Health.Status}}",cid)!="healthy":
-        raise RuntimeError("Health check failed")
+    command, services = layout(release)
+    live = ROOT/"live.json"
+    # During the first migration a rollback must release the frontend port
+    # and stop the new poller before starting the old single-container app.
+    if command == LEGACY and live.exists() and "backend" in read(live)["services"]:
+        run(*COMPOSE,"stop","-t","30",*TARGETS,timeout=120)
+    write(live,compose_file(release))
+    run(*command,"up","-d","--no-build","--pull","never","--force-recreate",
+        "--wait","--wait-timeout","150",*services,timeout=240)
+    for name in services:
+        cid = run(*command,"ps","-q",name)
+        if not cid or run("docker","inspect","--format","{{.State.Health.Status}}",cid)!="healthy":
+            raise RuntimeError("Health check failed")
+    # Health alone does not establish which data volume or application images started.
+    if not running_release_matches(release):
+        raise RuntimeError("Release images or volume changed")
     write(ROOT/"current.json",release)
 
 
-def stop():
-    run(*COMPOSE,"stop","-t","30","secretary",timeout=60)
+def stop(release):
+    command, services = layout(release)
+    run(*command,"stop","-t","30",*services,timeout=120)
 
 
 def backup(old,new):
@@ -165,20 +192,28 @@ def backup(old,new):
               "assert not list(p('/data/app').iterdir()); "
               "shutil.copytree('/old/app','/data/app',dirs_exist_ok=True,symlinks=True); "
               "assert p('/data/app/bot.db').stat().st_size==p('/old/app/bot.db').stat().st_size")
+    image = old["images"]["backend"] if "images" in old else old["image"]
     run("docker","run","--rm","--network","none","--read-only","--cap-drop","ALL","--security-opt",
         "no-new-privileges","--user","10001:10001","--mount","type=volume,src="+old["volume"]+",dst=/old,readonly",
-        "--mount","type=volume,src="+new["volume"]+",dst=/data","--entrypoint","python",old["image"],
+        "--mount","type=volume,src="+new["volume"]+",dst=/data","--entrypoint","python",image,
         "-I","-c",script,timeout=300)
 
 
 def running_release_matches(release):
-    cid = run(*COMPOSE, "ps", "-q", "secretary")
-    if not cid:
-        return False
-    fields = '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}} {{.Image}}'
-    actual = run("docker", "inspect", "--format", fields, cid).split()
-    return (len(actual) == 2 and actual[0] == release["volume"]
-            and actual[1] == run("docker", "image", "inspect", "--format", "{{.Id}}", release["image"]))
+    command, services = layout(release)
+    for name in services:
+        cid = run(*command, "ps", "-q", name)
+        if not cid:
+            return False
+        tag = release["images"][name] if "images" in release else release["image"]
+        fields = '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}} {{.Image}}'
+        actual = run("docker","inspect","--format",fields,cid).split()
+        if name in ("backend", "secretary"):
+            if len(actual) != 2 or actual[0] != release["volume"]:
+                return False
+        if not actual or actual[-1] != run("docker","image","inspect","--format","{{.Id}}",tag):
+            return False
+    return True
 
 
 def recover():
@@ -206,7 +241,7 @@ def switch(old,new):
     write(journal,old)
     failure = "rollback"
     try:
-        stop()
+        stop(old)
         failure = "backup_failed"
         backup(old,new)
         failure = "rollback"
@@ -225,14 +260,15 @@ def deploy(current,target):
     old = read(ROOT/"current.json")
     if old["revision"]!=current or check_git(current,old["repository"])["latest"] != target:
         return "changed"
-    new = dict(revision=target, repository=old["repository"],image="secretary-managed:"+target,
+    new = dict(revision=target, repository=old["repository"],images=release_images(target),
                volume="secretary-bot_data_"+secrets.token_hex(8))
     with tempfile.TemporaryFile() as archive:
         subprocess.run(["git","archive","--format=tar",target], **CWD,
                        stdout=archive,stdin=subprocess.DEVNULL,timeout=60)
-        archive.seek(0)
-        run("docker", "build", "-f", "backend/Dockerfile", "--target", "runtime",
-            "-t", new["image"], "-", source=archive, timeout=1200)
+        for service, stage in TARGETS.items():
+            archive.seek(0)
+            run("docker", "build", "-f", "backend/Dockerfile", "--target", stage,
+                "-t", new["images"][service], "-", source=archive, timeout=1200)
     return switch(old,new)
 
 
@@ -280,13 +316,18 @@ def initialize():
     sha = revision()
     repo = repository(run("git","remote","get-url","origin"))
     check_git(sha,repo)
-    cid = run("docker","compose","-p","secretary-bot","-f","compose.yaml","ps","-q","secretary")
+    containers = {name: run("docker","compose","-p","secretary-bot","-f","compose.yaml","ps","-q",name)
+                  for name in TARGETS}
+    if not all(containers.values()):
+        raise SystemExit("Start backend, telegram and frontend before installing the agent")
+    cid = containers["backend"]
     volume = run("docker","inspect","--format",'{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}',cid)
     if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*",volume):
         raise SystemExit("Expected a named /data volume")
-    tag = "secretary-managed:"+sha
-    run("docker","image","tag",run("docker","inspect","--format","{{.Image}}",cid),tag)
-    activate(dict(revision=sha,image=tag,volume=volume,repository=repo))
+    images = release_images(sha)
+    for name, tag in images.items():
+        run("docker","image","tag",run("docker","inspect","--format","{{.Image}}",containers[name]),tag)
+    activate(dict(revision=sha,images=images,volume=volume,repository=repo))
 
 
 def serve(preview):
@@ -312,7 +353,7 @@ def serve(preview):
                 scan = now+6
                 if preview:
                     if not run("docker","ps","-q","--filter","label=com.docker.compose.project=secretary-preview",
-                               "--filter","label=com.docker.compose.service=secretary"):
+                               "--filter","label=com.docker.compose.service=backend"):
                         return
                 else:
                     state.update(system())

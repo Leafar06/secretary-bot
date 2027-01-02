@@ -1,0 +1,42 @@
+# Only for the updater to verify, stop or roll back an existing one-image release.
+# The image and external data volume come from the managed live.json.
+name: secretary-bot
+services:
+  secretary:
+    restart: unless-stopped
+    ports: ["127.0.0.1:8765:8765"]
+    environment:
+      TZ: ${SECRETARY_TZ:-Europe/Samara}
+      SECRETARY_PUBLIC_ORIGIN: ${SECRETARY_PUBLIC_ORIGIN:-}
+      SECRETARY_HOST: /metrics/host.json
+      SECRETARY_HOST_REQUEST: /run/secretary-host.request
+      SECRETARY_METRICS: /metrics/snapshot.json
+    volumes:
+      - data:/data
+      - ./.local/metrics:/metrics:ro
+      - type: bind
+        source: ./.local/host.request
+        target: /run/secretary-host.request
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /proc/1/net/dev
+        target: /host-net
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/health', timeout=3).close()"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+      start_interval: 2s
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "3"

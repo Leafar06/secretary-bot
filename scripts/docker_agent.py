@@ -12,15 +12,18 @@ LOCAL = Path(__file__).resolve().parents[1] / ".local"
 METRICS = LOCAL / "metrics"
 REQUEST = LOCAL / "request.json"
 FORMAT = '\t'.join(('{{.ID}}', '{{.Names}}', '{{.State}}',
-                    '{{.Label "com.docker.compose.project"}}', '{{.Label "com.docker.compose.service"}}'))
+                    '{{.Label "com.docker.compose.project"}}', '{{.Label "com.docker.compose.service"}}',
+                    '{{.Label "io.secretary-bot.protected"}}'))
 INSPECT = ('{{.Id}}\t{{.Name}}\t{{.State.Status}}\t{{.State.StartedAt}}\t'
            '{{index .Config.Labels "com.docker.compose.project"}}\t'
-           '{{index .Config.Labels "com.docker.compose.service"}}')
+           '{{index .Config.Labels "com.docker.compose.service"}}\t'
+           '{{index .Config.Labels "io.secretary-bot.protected"}}')
 ALLOWED = {"start": ("created", "exited"), "stop": ("running",), "restart": ("running",)}
 
 
-def eligible(name, project, service):
+def eligible(name, project, service, protected):
     return (bool(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name))
+            and protected != "true"
             and project not in {"secretary-preview", "secretary-bot"}
             and service != "secretary"
             and not name.startswith(("secretary-preview-", "secretary-bot-")))
@@ -30,10 +33,10 @@ def targets(output):
     ready = False
     allowed = {}
     for line in output.splitlines():
-        cid, name, state, project, service = (line.split("\t") + [""] * 5)[:5]
-        if project == "secretary-preview" and service == "secretary" and state == "running":
+        cid, name, state, project, service, protected = (line.split("\t") + [""] * 6)[:6]
+        if project == "secretary-preview" and service in {"backend", "secretary"} and state == "running":
             ready = True
-        if re.fullmatch(r"[0-9a-f]{64}", cid) and eligible(name, project, service):
+        if re.fullmatch(r"[0-9a-f]{64}", cid) and eligible(name, project, service, protected):
             allowed[cid] = name
     return allowed if ready else None
 
@@ -46,9 +49,9 @@ def execute(cli, allowed, request):
 
     def inspect():
         raw = cli("container", "inspect", "--format", INSPECT, cid).rstrip("\r\n")
-        actual, name, state, started, project, service = raw.split("\t")
+        actual, name, state, started, project, service, protected = raw.split("\t")
         name = name.removeprefix("/")
-        if actual != cid or name != allowed[cid] or not eligible(name, project, service):
+        if actual != cid or name != allowed[cid] or not eligible(name, project, service, protected):
             raise ValueError()
         return state, started
 
