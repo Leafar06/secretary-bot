@@ -31,11 +31,18 @@ export type Config = {
   username: string;
   model: string;
   context: number;
+  context_chars: number;
+  private_hours: number;
+  group_hours: number;
+  business_hours: number;
+  search_mode: "off" | "owner" | "groups" | "all";
   owner_username: string;
   provider: string;
   protocol: string;
   base_url: string;
   daily_requests: number;
+  voice_mode: "off" | "owner" | "chats" | "secretary" | "all";
+  voice_minutes: number;
   temperature: number;
   max_tokens: number;
   limit: number;
@@ -163,6 +170,7 @@ export type State = {
   telegramProofRequired: boolean;
   config: Config;
   hasKey: boolean;
+  voiceSeconds: number;
   hasToken: boolean;
   pairing: { bot: string; username: string; url: string | null } | null;
   status: "on" | "off" | "retry";

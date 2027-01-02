@@ -56,6 +56,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                             ("post","settings/telegram"),("post","models"),("post","telegram/stop"),
                             ("post","telegram/groups?action=enable"),("post","telegram/secretary?action=enable"),
                             ("get","presets"),("post","presets"),("post","presets/u1/remove"),("post","presets/u1/edit"),
+                            ("get","contacts"),("post","contacts"),("get","context"),("post","context/settings"),
                             ("post","password"),("post","context/clear")]:
             response = await self.client.request(method,path)
             self.assertEqual(response.status_code,401,path)
@@ -1559,6 +1560,13 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def provider(self, request):
         method = request.url.path.split("/")[-1]
+        if method in ("getFile", "sample.oga", "asr"):
+            self.audio_calls.append(request)
+            if method == "getFile":
+                return httpx.Response(200, json={"result":{"file_path":self.voice_path}})
+            if method == "sample.oga":
+                return httpx.Response(200, content=self.audio)
+            return httpx.Response(self.asr_status, json={"text":self.transcript, "duration_ms":self.duration_ms})
         if method == "balance":
             self.balances.append(request)
             return httpx.Response(200, json=self.balance)
@@ -1582,8 +1590,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"data": {"label": "ok"}})
         if method == "completions":
             self.requests.append(json.loads(request.content))
-            text = "" if self.failure == "no_text" else "ответ"
-            return httpx.Response(200, json={"choices": [{"message": {"content": text}}],
+            text = "" if self.failure == "no_text" else getattr(self, "model_answer", "ответ")
+            return httpx.Response(200, json={"choices": [{"message": {"content": text, **getattr(self, "model_extra", {})}}],
                                              "usage": getattr(self, "usage", {"cost": .05, "total_tokens": 24})})
         if method == "getMe":
             result = getattr(self,"bot_identity",{"id":12345,"username": "test_bot", "is_bot": True, "can_connect_to_business": True})
@@ -1612,6 +1620,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         elif method == "sendMessage":
             if self.failure == "send":
                 return httpx.Response(403)
+            if self.failure == "html" and json.loads(request.content).get("parse_mode") == "HTML":
+                return httpx.Response(400)
             self.messages.append(json.loads(request.content))
             self.sent.set()
             result = {"message_id": len(self.messages)}
@@ -1627,6 +1637,203 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     def incoming(self, text="Вопрос", uid=456, **data):
         return {"message_id":7, "business_connection_id":"owner-link", "date":int(time.time()),
                 "from":{"id":uid}, "chat":{"type":"private","id":uid}, "text":text, **data}
+
+    async def test_search_scope_sources_and_no_history(self):
+        self.linked_owner()
+        await self.post("settings/ai", provider="deepseek", key="test", model="deepseek-flash")
+        await self.telegram("Личная информация")
+        self.assertNotIn("tools", self.requests[0])
+        await self.telegram("/search погода", user=456)
+        await self.group("/search@test_bot погода")
+        self.assertEqual(len(self.requests), 1)
+        self.model_extra = {"annotations": [
+            {"type": "url_citation", "url_citation": {"url": url}}
+            for url in ("https://example.org/a", "https://example.org/a", "javascript:bad", "https://u:p@test")]}
+        await self.telegram("/search погода")
+        request = self.requests[-1]
+        self.assertEqual(request["tools"], [{"type": "deepseek_web_search"}])
+        self.assertEqual(request["messages"][1:], [{"role": "user", "content": "погода"}])
+        self.assertEqual(self.messages[-1]["text"].count("https://example.org/a"), 1)
+        self.assertNotIn("bad", self.messages[-1]["text"])
+        self.assertNotIn("u:p", self.messages[-1]["text"])
+        self.assertEqual(len(self.app.state.bot.store.context("private:123", 0)), 1)
+        await self.post("settings/ai", search_mode="groups")
+        await self.group("/search погода", uid=456)
+        self.assertEqual(len(self.requests), 2)
+        self.model_extra = {"server_tool_calls": [{"calls": [{"type": "deepseek_web_search",
+                            "status": "completed", "sources": [{"url": "https://example.com/b"}]}]}]}
+        await self.group("/search@test_bot прогноз", uid=456)
+        self.assertIn("https://example.com/b", self.messages[-1]["text"])
+        self.assertEqual(self.messages[-1]["message_thread_id"], 42)
+        self.model_extra = {}
+        await self.telegram("/search погода")
+        self.assertIn("источник", self.messages[-1]["text"])
+        await self.post("settings/ai", search_mode="off")
+        await self.telegram("/search погода")
+        self.assertEqual(len(self.requests), 4)
+
+    async def test_search_respects_budget_and_ignores_indirect_messages(self):
+        self.linked_owner()
+        bot = self.app.state.bot
+        await self.post("settings/ai", provider="deepseek", key="test", model="another",
+                        search_mode="all", daily_requests=1)
+        await self.post("settings/admin", admin_enabled=True, admin_ai=True, admin_private=True)
+        await bot.business_message(self.incoming("/search вопрос"))
+        await bot.handle({"from":{"id":456}, "chat":{"type":"private","id":456},
+                          "text":"/search вопрос", "forward_origin":{"type":"user"}})
+        await self.telegram("/login")
+        code = re.search(r"[0-9]{8}", self.messages[-1]["text"])[0]
+        await self.telegram("/search " + code)
+        self.assertFalse(self.requests)
+        await self.telegram("/search вопрос")
+        self.assertEqual(self.requests[0]["model"], "deepseek-flash")
+        self.assertEqual(self.requests[0]["messages"][-1]["content"], "вопрос")
+        self.assertEqual(bot.store.today()["requests"], 1)
+        await self.telegram("/search вопрос", user=456)
+        self.assertEqual(len(self.requests), 1)
+        self.assertIn("лимит", self.messages[-1]["text"])
+
+    async def test_secretary_contact_prompt_only_in_owners_inbox(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        bot = self.app.state.bot
+        await self.telegram("привет", user=456)
+        self.assertEqual((await self.client.get("contacts")).json(), [])
+        self.assertNotEqual((await self.client.post("contacts", json={
+            "uid":"456", "prompt":"личный стиль", "previous":""})).status_code, 200)
+        await bot.business_message(self.incoming(**{"from":{"id":456,"username":"friend"}}))
+        self.assertIn("@friend", (await self.client.get("contacts")).text)
+        await self.post("contacts", uid="456", prompt="личный стиль", previous="")
+        stale = await self.client.post("contacts", json={"uid":"456", "prompt":"старое", "previous":""})
+        self.assertEqual(stale.status_code, 409)
+        self.assertFalse(bot.store.context("business:123:456", 0))
+        self.assertTrue(bot.store.context("private:456", 0))
+        await bot.business_message(self.incoming())
+        self.assertEqual(self.requests[-1]["messages"][0]["content"], "личный стиль")
+        await self.telegram("тот же человек", user=456)
+        await self.group("@test_bot привет", uid=456)
+        await bot.business_message(self.incoming(uid=567))
+        self.assertNotIn("личный стиль", str(self.requests[-3:]))
+        self.assertNotIn("личный стиль", (await self.client.get("state")).text)
+        await self.post("contacts", uid="456", prompt="", previous="личный стиль")
+        await bot.business_message(self.incoming())
+        self.assertEqual(self.requests[-1]["messages"][0]["content"], bot.store.settings.secretary_prompt)
+        bot.store.save(bot.store.settings.model_copy(update={"owner": "888"}))
+        self.assertFalse(bot.store.contacts())
+
+    async def test_memory_migration_and_retention_restart(self):
+        with TemporaryDirectory() as folder:
+            store = Store(Path(folder))
+            with store.db:
+                store.db.execute("ALTER TABLE context_cache DROP COLUMN updated")
+                payload = store.cipher.encrypt(json.dumps([["first", "a"], ["second", "b"]]).encode())
+                store.db.execute("INSERT INTO context_cache VALUES(?,?,?)", ("private:123", 0, payload))
+            store.db.close()
+            store = Store(Path(folder))
+            self.assertEqual(len(store.context("private:123", 0)), 2)
+            store.save(store.settings.model_copy(update={"context":1,"private_hours":1}))
+            store.save(store.settings.model_copy(update={"context":10}))
+            self.assertEqual(store.context("private:123", 0), [["second","b"]])
+            with store.db:
+                store.db.execute("UPDATE context_cache SET updated=1")
+            store.db.close()
+            store = Store(Path(folder))
+            self.assertFalse(store.db.execute("SELECT * FROM context_cache").fetchall())
+            store.db.close()
+
+    async def test_memory_contact_selection_and_clear(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        bot = self.app.state.bot
+        await bot.business_message(self.incoming("секретный текст"))
+        await self.telegram("личное", user=456)
+        data = (await self.client.get("context")).json()
+        self.assertEqual({entry["target"] for entry in data}, {"business:456", "private:456"})
+        self.assertNotIn("секретный текст", str(data))
+        for invalid in ({"target":"business:*"}, {"scope":"group"}, {"target":""}):
+            self.assertEqual((await self.client.post("context/clear", json=invalid)).status_code,422)
+        self.assertTrue(bot.store.context("business:123:456", 0))
+        await self.post("context/clear", target="business:456")
+        self.assertFalse(bot.store.context("business:123:456", 0))
+        self.assertTrue(bot.store.context("private:456", 0))
+
+    async def test_publish_old_ai_panel_cannot_reenable_memory(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        await self.post("context/settings", context=0)
+        res = await self.client.post("settings/ai", json={
+            "context":10, "model":"test", "temperature":0.7, "max_tokens":1024})
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(self.app.state.bot.store.settings.context, 0)
+
+    async def test_publish_memory_conflict_keeps_newer_history(self):
+        self.linked_owner()
+        await self.post("context/settings", context=1)
+        old = dict(context=1, context_chars=16000, private_hours=0, group_hours=0, business_hours=0)
+        await self.post("context/settings", context=5)
+        store = self.app.state.bot.store
+        pairs = [["first", "one"], ["next", "two"]]
+        store.remember("private:123", 0, pairs)
+        legacy = await self.client.post("context/settings", json={**old, "group_hours":3})
+        self.assertEqual(legacy.status_code, 409)
+        stale = await self.client.post("context/settings", json={**old, "group_hours":3, "previous":old})
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(store.context("private:123", 0), pairs)
+        await self.post("context/settings", group_hours=3, previous={**old, "context":5})
+        self.assertEqual(store.settings.group_hours, 3)
+
+    async def test_publish_renamed_bot_preserves_concurrent_memory_changes(self):
+        self.linked_owner()
+        bot = self.app.state.bot
+        async def renamed(token):
+            await self.post("context/settings", context=0)
+            return "renamed_bot"
+        with patch.object(bot, "identify", renamed):
+            await bot.start()
+        await bot.stop()
+        self.assertEqual(bot.store.settings.username, "renamed_bot")
+        self.assertEqual(bot.store.settings.context, 0)
+
+    async def test_publish_catalog_revoked_during_collection(self):
+        async def collect(client, cfg):
+            self.access.revoke_all()
+            return ["private model"]
+        with patch("backend.server.models", collect):
+            result = await self.client.post("models", json={"key":"test"})
+        self.assertEqual(result.status_code, 401)
+        self.assertNotIn("private model", result.text)
+
+    async def test_publish_report_revoked_during_collection(self):
+        async def collect(overview, source):
+            self.access.revoke_all()
+            return "private report", True
+        with patch("backend.server.report", collect):
+            result = await self.client.get("admin/report?source=all")
+        self.assertEqual(result.status_code, 401)
+        self.assertNotIn("private report", result.text)
+
+    async def test_memory_expiry_size_and_scoped_clear(self):
+        self.linked_owner()
+        store = self.app.state.bot.store
+        self.assertEqual(store.settings.group_hours, 0)
+        for channel in ("private:123", "private:456", "business:123:456", "group:-42:0"):
+            store.remember(channel, 1 if channel.startswith("group") else 0, [["x"*600, "a"], ["b", "c"]])
+        old = int(time.time()) - 7200
+        store.db.execute("UPDATE context_cache SET updated=?", (old,))
+        await self.post("context/settings", context_chars=500, group_hours=1, private_hours=3)
+        self.assertFalse(store.context("group:-42:0", 1))
+        self.assertFalse(store.allow_quote("group:-42:0", old))
+        await self.post("context/settings", context_chars=2000, group_hours=0)
+        self.assertFalse(store.allow_quote("group:-42:0", old))
+        self.assertEqual(store.context("private:456", 0), [["b", "c"]])
+        await self.post("context/clear", target="private:456")
+        self.assertFalse(store.context("private:456", 0))
+        self.assertTrue(store.context("private:123", 0))
+        await self.post("context/clear", target="business")
+        self.assertFalse(store.context("business:123:456", 0))
+        self.assertTrue(store.context("private:123", 0))
+        store.db.execute("UPDATE context_cache SET updated=?", (old - 4000,))
+        self.assertFalse(store.context("private:123", 0))
 
     async def test_secretary_poll_and_rights(self):
         self.linked_owner()
@@ -1764,6 +1971,359 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             msg["reply_to_message"]={"message_id":reply, "date":quoted_at,
                                      "from":{"id":bot_id,"is_bot":True},"text":"ответ"}
         await self.app.state.bot.handle(msg)
+
+    async def test_telegram_formatting_and_raw_memory(self):
+        self.linked_owner()
+        await self.post("settings/ai",key="test")
+        self.model_answer = "## Сводка\n\n* **Важно** и *курсив*\n* 2 * 3 = 6, `a*b` & <b>текст</b>"
+        await self.telegram("вопрос")
+        await self.group("@test_bot вопрос")
+        await self.app.state.bot.business_message(self.incoming())
+        await self.post("settings/admin", admin_enabled=True, admin_ai=True)
+        await self.telegram("/admin Как дела?")
+        self.assertEqual(len(self.messages),4)
+        for message in self.messages:
+            self.assertEqual(message["parse_mode"],"HTML")
+            self.assertIn("<b>Сводка</b>",message["text"])
+            self.assertIn("• <b>Важно</b> и <i>курсив</i>",message["text"])
+            self.assertIn("2 * 3 = 6, <code>a*b</code> &amp; &lt;b&gt;",message["text"])
+        self.assertTrue(self.messages[-1]["protect_content"])
+        self.assertEqual(self.messages[1]["reply_parameters"]["message_id"],777)
+        self.assertEqual(self.app.state.bot.store.context("private:123",0)[0][1],self.model_answer)
+        await self.telegram("/prompt **дословно**")
+        self.assertIn("**дословно**",self.messages[-1]["text"])
+        self.assertNotIn("parse_mode",self.messages[-1])
+
+    async def test_telegram_formatting_fallback_and_long_code(self):
+        self.linked_owner()
+        await self.post("settings/ai",key="test")
+        self.failure = "html"
+        self.model_answer = "**Привет** & 1 < 2"
+        await self.telegram("привет")
+        self.assertEqual(self.messages[-1]["text"],"Привет & 1 < 2")
+        self.assertNotIn("parse_mode",self.messages[-1])
+        self.failure = None
+        code = "x = a ** 2 < 5  # 👋\n" * 390
+        self.model_answer = "```python\n" + code + "```"
+        await self.group("@test_bot код")
+        from html import unescape
+        parts = []
+        for msg in self.messages[1:]:
+            self.assertEqual(msg["parse_mode"],"HTML")
+            self.assertTrue(msg["text"].startswith("<pre>") and msg["text"].endswith("</pre>"))
+            part = unescape(msg["text"][5:-6])
+            self.assertLessEqual(len(part.encode("utf-16-le"))//2,4096)
+            parts.append(part)
+        self.assertGreater(len(parts),1)
+        self.assertEqual("".join(parts).rstrip(),code.rstrip())
+
+    @staticmethod
+    def opus_clip(milliseconds):
+        # Single logical stream with 20 ms Opus silence packets and 312 samples of pre-skip.
+        from struct import pack
+        def page(number, flags, position, packets):
+            return (pack("<4sBBQIIIB", b"OggS", 0, flags, position, 1, number, 0, len(packets))
+                    + bytes(map(len, packets)) + b"".join(packets))
+        head = b"OpusHead" + pack("<BBHIhB", 1, 1, 312, 48000, 0, 0)
+        data = page(0, 2, 0, [head]) + page(1, 0, 0, [b"OpusTags" + bytes(8)])
+        end = milliseconds * 48 + 312
+        frames = (end + 959) // 960
+        for first in range(0, frames, 50):
+            count = min(frames-first, 50)
+            final = first + count == frames
+            data += page(2 + first//50, 4 if final else 0, end if final else (first+count)*960,
+                         [b"\xf8\xff\xfe"] * count)
+        return data
+
+    async def test_publish_secretary_permission_changed_before_upload(self):
+        msg = await self.setup_voice("secretary")
+        bot = self.app.state.bot
+        bot.update_connection(self.connection)
+        original = bot.tg
+        async def get_file(token, method, **data):
+            result = await original(token, method, **data)
+            if method == "getFile":
+                bot.update_connection(self.connection | {"rights": {"can_reply": False}})
+            return result
+        with patch.object(bot, "tg", get_file):
+            await bot.business_message(self.incoming("", voice=msg["voice"]))
+        self.assertEqual(bot.store.voice_today(), 0)
+        self.assertFalse(self.messages or self.requests)
+
+    async def test_publish_secretary_permission_changed_between_chunks(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        bot = self.app.state.bot
+        self.model_answer = "длинный ответ " * 500
+        original = bot.tg
+        async def send(token, method, **data):
+            result = await original(token, method, **data)
+            if method == "sendMessage":
+                bot.update_connection(self.connection | {"is_enabled": False})
+            return result
+        with patch.object(bot, "tg", send):
+            await bot.business_message(self.incoming())
+        self.assertEqual(len(self.messages), 1)
+        self.assertFalse(bot.store.context("business:123:456", 0))
+
+    async def test_publish_voice_check_duration_before_charging(self):
+        msg = await self.setup_voice("all", voice_minutes=1)
+        bot = self.app.state.bot
+        bot.store.reserve_voice(58)
+        self.audio = self.opus_clip(2300)
+        await bot.handle(msg)
+        self.assertEqual(bot.store.voice_today(), 58)
+        self.assertEqual(len(self.audio_calls), 2)
+        self.assertFalse(self.requests)
+        self.audio = self.opus_clip(2000)
+        self.duration_ms = 2000
+        await bot.handle(msg)
+        self.assertEqual(bot.store.voice_today(), 60)
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_publish_incomplete_and_chained_voice_stay_local(self):
+        msg = await self.setup_voice()
+        for clip in (self.opus_clip(2000)[:-1], self.opus_clip(2000)*2, self.opus_clip(120001)):
+            self.audio = clip
+            await self.app.state.bot.handle(msg)
+        self.assertEqual(self.app.state.bot.store.voice_today(), 0)
+        self.assertFalse(self.requests)
+
+    async def setup_voice(self, mode="owner", **settings):
+        self.linked_owner()
+        self.audio_calls = []
+        self.voice_path = "voice/sample.oga"
+        self.audio = self.opus_clip(2000)
+        self.transcript = "Как приготовить чай?"
+        self.duration_ms = 2300
+        self.asr_status = 200
+        await self.post("settings/ai", provider="deepseek", key="deepseek-key", voice_mode=mode, **settings)
+        return {"chat":{"type":"private","id":123}, "from":{"id":123}, "message_id":17,
+                "voice":{"file_id":"sample", "duration":2, "file_size":len(self.audio)}}
+
+    async def test_voice_off_is_free_and_preserves_group_rules(self):
+        from backend.media import DISABLED
+        bot = self.app.state.bot
+        self.assertEqual(bot.store.settings.voice_mode, "off")
+        msg = await self.setup_voice("off")
+        await bot.handle(msg)
+        self.assertEqual(self.messages[-1]["text"], DISABLED)
+        group = msg | {"chat":{"type":"supergroup", "id":-123}}
+        await bot.handle(group)
+        self.assertEqual(len(self.messages), 1)
+        await bot.handle(group | {"reply_to_message":{"from":{"id":12345,"is_bot":True},"message_id":2}})
+        self.assertEqual(self.messages[-1]["text"], DISABLED)
+        self.assertEqual(self.messages[-1]["reply_parameters"]["message_id"],17)
+        await bot.business_message(self.incoming("",voice=msg["voice"]))
+        self.assertEqual(self.messages[-1]["text"], DISABLED)
+        self.assertEqual(self.messages[-1]["business_connection_id"], "owner-link")
+        self.assertFalse(self.audio_calls or self.requests)
+        self.assertFalse(bot.store.context("private:123",0))
+        await self.telegram("Обычный вопрос")
+        self.assertEqual(len(self.requests),1)
+
+    async def test_voice_deepseek_same_key_and_command_isolation(self):
+        msg = await self.setup_voice()
+        bot = self.app.state.bot
+        await self.post("settings/admin", admin_enabled=True, admin_ai=True, admin_private=True)
+        self.transcript = "/login"
+        await bot.handle(msg)
+        get, download, asr = self.audio_calls
+        self.assertEqual(json.loads(get.content), {"file_id":"sample"})
+        self.assertEqual(str(download.url), f"https://api.telegram.org/file/bot{self.token}/voice/sample.oga")
+        self.assertNotIn("Authorization", download.headers)
+        self.assertEqual(str(asr.url), "https://api.deepseek.com/v1/tools/asr")
+        self.assertEqual(asr.headers["authorization"], "Bearer deepseek-key")
+        self.assertIn(b'name="file"', asr.content)
+        self.assertIn(self.audio, asr.content)
+        self.assertNotIn(self.token.encode(),asr.content)
+        self.assertIsNone(self.access.telegram_code)
+        self.assertNotIn("Диск данных", str(self.requests))
+        self.assertEqual(self.requests[-1]["messages"][-1]["content"],"/login")
+        self.assertEqual(self.messages[-1]["text"], "ответ")
+        self.assertEqual((await self.client.get("state")).json()["voiceSeconds"],3)
+        self.transcript = self.access.issue()
+        await bot.handle(msg)
+        self.assertEqual(len(self.requests),1)
+        self.assertNotIn(self.transcript, str(bot.store.context("private:123",0)))
+
+    async def test_voice_turn_off_in_panel_stops_spending(self):
+        msg = await self.setup_voice("all")
+        bot = self.app.state.bot
+        await bot.handle(msg)
+        self.assertEqual(len(self.audio_calls),3)
+        before = bot.store.context("private:123",0)
+        await self.post("settings/ai",voice_mode="off")
+        await bot.handle(msg)
+        self.assertIn("Сейчас я не отвечаю на голосовые сообщения",self.messages[-1]["text"])
+        self.assertEqual(len(self.audio_calls),3)
+        self.assertEqual(len(self.requests),1)
+        self.assertEqual(bot.store.context("private:123",0),before)
+        self.assertEqual(bot.store.voice_today(),3)
+        for values in ({"voice_minutes":0},{"voice_minutes":1441},{"voice_mode":"other"}):
+            self.assertEqual((await self.client.post("settings/ai",json=values)).status_code,400)
+        self.client.cookies.clear()
+        self.assertEqual((await self.client.post("settings/ai",json={"voice_mode":"all"})).status_code,401)
+        self.assertEqual(bot.store.settings.voice_mode,"off")
+
+    async def test_review_voice_stale_panel_cannot_restore_paid_mode(self):
+        msg = await self.setup_voice("all")
+        old = {"voice_mode":"all", "voice_minutes":10}
+        await self.post("settings/ai", voice_mode="off", voice_minutes=2)
+        response = await self.client.post("settings/ai", json={
+            **old, "model":"another", "previousVoice":old})
+        self.assertEqual(response.status_code,409)
+        bot = self.app.state.bot
+        self.assertEqual(bot.store.settings.voice_mode,"off")
+        self.assertEqual(bot.store.settings.voice_minutes,2)
+        self.assertNotEqual(bot.store.settings.model,"another")
+        await bot.handle(msg)
+        self.assertFalse(self.audio_calls)
+        await self.post("settings/ai", voice_mode="owner",
+                        previousVoice={"voice_mode":"off","voice_minutes":2})
+        await bot.handle(msg)
+        self.assertEqual(len(self.audio_calls),3)
+
+    async def test_review_owner_voice_and_post_keep_codes_out_of_group_context(self):
+        msg = await self.setup_voice("chats")
+        bot = self.app.state.bot
+        code = self.access.issue()
+        self.transcript = f"Мой код {code[:4]} {code[4:]}"
+        chat = {"type":"group","id":-123}
+        await bot.handle(msg | {"chat":chat, "reply_to_message":{
+            "from":{"id":12345,"is_bot":True},"message_id":2}})
+        self.assertEqual(len(self.audio_calls),3)
+        await bot.handle({"chat":chat,"from":{"id":123},"text":"@test_bot ответь",
+                          "reply_to_message":{"chat":chat,"text":code,"forward_origin":{"type":"channel"}}})
+        self.assertFalse(self.requests)
+        self.assertFalse(self.messages)
+        self.assertEqual(bot.store.context("group:-123:0",1),[])
+        await self.post("login", code=code)
+
+    async def test_voice_scope_and_secretary_rights(self):
+        msg = await self.setup_voice()
+        bot = self.app.state.bot
+        await bot.handle(msg | {"from":{"id":456},"chat":{"type":"private","id":456}})
+        self.assertFalse(self.audio_calls)
+        await self.post("settings/ai", voice_mode="secretary")
+        await bot.handle(msg)
+        bot.update_connection(self.connection | {"rights":{"can_read_messages":True}})
+        await bot.business_message(self.incoming("",voice=msg["voice"]))
+        self.assertFalse(self.audio_calls)
+        bot.update_connection(self.connection)
+        await bot.business_message(self.incoming("",voice=msg["voice"]))
+        self.assertEqual(self.messages[-1]["business_connection_id"], "owner-link")
+        self.assertEqual(self.requests[-1]["messages"][0]["content"], bot.store.settings.secretary_prompt)
+        self.assertIn(self.transcript, str(bot.store.context("business:123:456",0)))
+        await self.post("settings/ai",voice_mode="chats")
+        group = msg | {"chat":{"type":"group","id":-123}}
+        await bot.handle(group)
+        self.assertEqual(len(self.audio_calls),3)
+        await bot.handle(group | {"reply_to_message":{"from":{"id":12345,"is_bot":True},"message_id":2}})
+        self.assertEqual(len(self.audio_calls),6)
+        await self.post("settings/ai",provider="openai",key="other-key")
+        self.assertEqual(bot.store.settings.voice_mode,"off")
+        await bot.handle(msg)
+        self.assertEqual(len(self.audio_calls),6)
+
+    async def test_voice_limits_and_errors(self):
+        msg = await self.setup_voice(voice_minutes=1)
+        bot = self.app.state.bot
+        for patch_voice in ({"duration":121},{"duration":61},{"file_size":8388609}):
+            await bot.handle(msg | {"voice":msg["voice"] | patch_voice})
+        self.assertFalse(self.audio_calls)
+        self.voice_path = "../outside.oga"
+        await bot.handle(msg)
+        self.assertEqual(len(self.audio_calls),1)
+        self.voice_path = "voice/sample.oga"
+        self.audio = b"invalid"
+        await bot.handle(msg)
+        self.assertEqual(len(self.audio_calls),3)
+        self.assertEqual(bot.store.voice_today(),0)
+        self.audio = self.opus_clip(2000)
+        self.asr_status = 503
+        await bot.handle(msg)
+        self.assertFalse(self.requests)
+        self.assertNotIn(self.token, str(self.messages))
+        self.assertEqual(bot.store.voice_today(),2)
+        self.asr_status = 200
+        self.duration_ms = 57800
+        await bot.handle(msg | {"voice":msg["voice"] | {"duration":57}})
+        self.assertEqual(bot.store.voice_today(),60)
+        await bot.handle(msg)
+        self.assertEqual(len(self.audio_calls),9)
+        self.assertEqual(len(self.requests),1)
+        other = Store(Path(self.temp.name))
+        self.addCleanup(other.db.close)
+        self.assertEqual(other.voice_today(),60)
+        await self.post("settings/ai", voice_minutes=10,daily_requests=1)
+        await bot.handle(msg)
+        self.assertEqual(len(self.audio_calls),9)
+
+    async def test_channel_post_and_caption_are_content_not_admin_commands(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        await self.post("settings/admin", admin_enabled=True, admin_ai=True, admin_private=True)
+        bot = self.app.state.bot
+        msg = {"chat":{"type":"private","id":123}, "from":{"id":123}}
+        post = {"forward_origin":{"type":"channel"}, "caption":"Библиотека открылась", "photo":[{}]}
+        await bot.handle(msg | post)
+        self.assertIn(post["caption"], self.requests[-1]["messages"][-1]["content"])
+        self.assertIn("кратк", str(self.requests[-1]).lower())
+        await bot.handle(msg | {"text":"Ещё новость", "forward_origin":post["forward_origin"]})
+        self.assertIn("Ещё новость", self.requests[-1]["messages"][-1]["content"])
+        self.assertNotIn("Диск данных", str(self.requests))
+        await bot.handle(msg | {"caption":"/login", "photo":[{}]})
+        self.assertIsNone(self.access.telegram_code)
+        self.assertNotIn("Диск данных", str(self.requests))
+
+    async def test_group_post_and_caption_are_explicit_and_scoped(self):
+        self.linked_owner()
+        await self.post("settings/ai", key="test")
+        msg = {"chat":{"type":"supergroup","id":-100}, "from":{"id":456}, "message_id":10}
+        original = {"chat":msg["chat"], "text":"Текст новости", "forward_origin":{"type":"channel"}}
+        bot = self.app.state.bot
+        await bot.handle(msg | original)
+        self.assertFalse(self.requests)
+        await bot.handle(msg | {"text":"@test_bot Что думаешь?", "reply_to_message":original})
+        self.assertIn(original["text"], self.requests[-1]["messages"][-1]["content"])
+        self.assertEqual(self.messages[-1]["reply_parameters"]["message_id"],10)
+        await bot.handle(msg | {"caption":"@test_bot подпись", "photo":[{}]})
+        self.assertIn("подпись", self.requests[-1]["messages"][-1]["content"])
+        self.assertNotIn(original["text"], str(self.requests[-1]))
+        for extra in ({"chat":{"id":-20}}, {"has_protected_content":True}, {"from":{"id":12345,"is_bot":True}}):
+            await bot.handle(msg | {"text":"@test_bot вопрос", "reply_to_message":original | extra})
+            self.assertNotIn(original["text"], str(self.requests[-1]))
+
+    async def test_review_group_mention_must_be_intentional(self):
+        self.linked_owner()
+        await self.post("settings/ai",key="test")
+        bot = self.app.state.bot
+        msg = {"chat":{"type":"supergroup","id":-100}, "from":{"id":456}, "message_id":10}
+        for source in ({"forward_origin":{"type":"channel"}}, {"forward_origin":{"type":"user"}},
+                       {"forward_from_chat":{"type":"channel"}}):
+            await bot.handle(msg | source | {"text":"Новость про @test_bot"})
+            await bot.handle(msg | source | {"caption":"@test_bot в публикации"})
+        self.assertFalse(self.requests or self.messages)
+        await bot.handle(msg | {"text":"@test_bot мнение?", "reply_to_message":msg | {
+            "text":"Новость про @test_bot", "forward_origin":{"type":"channel"}}})
+        self.assertIn("Новость про @test_bot", self.requests[-1]["messages"][-1]["content"])
+
+    async def test_review_group_quotes_respect_topic_and_protection(self):
+        self.linked_owner()
+        await self.post("settings/ai",key="test")
+        bot = self.app.state.bot
+        msg = {"chat":{"type":"supergroup","id":-100}, "from":{"id":456}, "message_id":10,
+               "message_thread_id":20,"is_topic_message":True}
+        original = {"text":"Старая тема","chat":msg["chat"],"message_id":3,
+                    "date":int(time.time())+1,"from":{"id":12345,"is_bot":True}}
+        for extra in ({"message_thread_id":19,"is_topic_message":True}, {"has_protected_content":True}):
+            await bot.handle(msg | {"text":"Продолжить", "reply_to_message":original | extra})
+        self.assertNotIn("Старая тема", str(self.requests))
+        await bot.handle(msg | {"text":"@test_bot вопрос","reply_to_message":{
+            "chat":msg["chat"],"message_thread_id":19,"is_topic_message":True,
+            "forward_origin":{"type":"channel"},"text":"Пост другой темы"}})
+        self.assertNotIn("Пост другой темы", str(self.requests))
 
     async def test_group_reply_tree(self):
         self.linked_owner()

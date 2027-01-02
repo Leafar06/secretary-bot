@@ -1,6 +1,7 @@
 """Single-owner sign-in. Only the bot and the local CLI can issue a code."""
 import asyncio
 import hashlib
+import re
 import secrets
 import time
 from argon2 import PasswordHasher
@@ -76,9 +77,13 @@ class OwnerAccess:
                 self.telegram_code = None
 
     def contains_code(self, text):
+        # Speech recognition and manual input can group digits, e.g. 1234 5678.
+        normalized = re.sub(r"[\s–—-]+", "", text)
+        if not re.search(r"[0-9]{8}", normalized):
+            return False
         row = self.db.execute("SELECT value FROM login_code WHERE expires>? AND attempts>0",
                               (int(time.time()),)).fetchone()
-        return bool(row and self.cipher.decrypt(row[0]) in text.encode())
+        return bool(row and self.cipher.decrypt(row[0]) in normalized.encode())
 
     def exchange(self, code, origin):
         now = int(time.time())

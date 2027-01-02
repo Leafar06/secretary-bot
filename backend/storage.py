@@ -38,7 +38,15 @@ class AlertRules(BaseModel):
     delay: Literal[10, 30, 60, 180, 300] = 60
 
 
-class Settings(BaseModel):
+class MemoryLimits(BaseModel, extra="forbid"):
+    context: int = Field(10, ge=0, le=40)
+    context_chars: int = Field(16000, strict=True, ge=500, le=200000)
+    private_hours: int = Field(0, strict=True, ge=0, le=8760)
+    group_hours: int = Field(0, strict=True, ge=0, le=8760)
+    business_hours: int = Field(0, strict=True, ge=0, le=8760)
+
+
+class Settings(MemoryLimits):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
     name: str = Field("Секретарь", min_length=1, max_length=36)
     prompt: str = Field(DEFAULT_PROMPT, min_length=1, max_length=8000)
@@ -55,7 +63,7 @@ class Settings(BaseModel):
     model: str = Field("openrouter/free", pattern=r"^[\w./:@+-]+$", max_length=200)
     temperature: float = Field(0.7, ge=0, le=2)
     max_tokens: int = Field(1024, ge=64, le=8192)
-    context: int = Field(10, ge=0, le=40)
+    search_mode: Literal["off", "owner", "groups", "all"] = "owner"
     limit: float = Field(1, ge=0, le=10000)
     owner: str = Field("", pattern=r"^([1-9]\d{0,15})?$")
     detached_owner: str = ""
@@ -67,6 +75,8 @@ class Settings(BaseModel):
     base_url: str = Field("", max_length=512)
     protocol: Literal["chat", "messages", "responses"] = "chat"
     daily_requests: int = Field(0, ge=0, le=1000000)
+    voice_mode: Literal["off", "owner", "chats", "secretary", "all"] = "off"
+    voice_minutes: int = Field(10, strict=True, ge=1, le=1440)
 
     def active_rules(self):
         r = self.alerts
@@ -107,6 +117,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS context_cache (
                 channel TEXT, anchor INTEGER, data BLOB, PRIMARY KEY(channel, anchor)
             );
+            CREATE TABLE IF NOT EXISTS secretary_contacts (
+                uid TEXT PRIMARY KEY, label BLOB, prompt BLOB, updated INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS context_resets (
                 channel TEXT PRIMARY KEY, cleared_at INTEGER
             );
@@ -114,6 +127,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS alert_state (id INTEGER PRIMARY KEY, data BLOB);
             CREATE TABLE IF NOT EXISTS runtime (id INTEGER PRIMARY KEY, enabled INTEGER);
             CREATE TABLE IF NOT EXISTS usage (created TEXT, tokens INTEGER, cost REAL, model TEXT);
+            CREATE TABLE IF NOT EXISTS voice_usage (day TEXT PRIMARY KEY, seconds INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS usage_created ON usage(created);
             CREATE TABLE IF NOT EXISTS deepseek_balance (
                 account BLOB, day TEXT, first BLOB, latest BLOB, PRIMARY KEY(account, day)
@@ -129,6 +143,12 @@ class Store:
             raw.setdefault("owner_prompt", raw["prompt"])
             raw.setdefault("secretary_prompt", raw["prompt"])
         self.settings = Settings.model_validate(raw)
+        if "updated" not in {r[1] for r in self.db.execute("PRAGMA table_info(context_cache)")}:
+            # Existing snapshots have no timestamp. Start retention from migration.
+            with self.db:
+                self.db.execute("ALTER TABLE context_cache ADD COLUMN updated INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("UPDATE context_cache SET updated=?", (int(time.time()),))
+        self.expire_context()
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(usage)")}
         if "provider" not in columns:
             self.db.execute("ALTER TABLE usage ADD COLUMN provider TEXT DEFAULT 'openrouter'")
@@ -143,6 +163,7 @@ class Store:
         binding = (self.settings.owner, self.settings.token) != (settings.owner, settings.token)
         if disconnected or transfer:
             settings = settings.model_copy(update={"admin_enabled": False, "admin_private": False, "admin_ai": False,
+                                                  "voice_mode": "off", "search_mode": "owner",
                                                   "docker_access": {},
                                                   "alerts": settings.alerts.model_copy(update={"enabled": False})})
         if binding:
@@ -158,6 +179,7 @@ class Store:
             if changed:
                 self._update_alert_state(settings)
             if binding:
+                self.db.execute("DELETE FROM secretary_contacts")
                 self.access.revision += 1
                 self.db.execute("DELETE FROM login_code")
                 if transfer:
@@ -177,6 +199,16 @@ class Store:
                     or bool(settings.key) != bool(self.settings.key)
                     or bool(settings.context) != bool(self.settings.context)):
                 self._clear_context(None)
+                self.context_version += 1
+            elif any(getattr(settings, k) != getattr(self.settings, k) for k in MemoryLimits.model_fields):
+                self._expire(self.settings)
+                self._expire(settings)
+                if settings.context < self.settings.context or settings.context_chars < self.settings.context_chars:
+                    for channel, anchor, blob in self.db.execute("SELECT channel,anchor,data FROM context_cache"):
+                        pairs = json.loads(self.cipher.decrypt(blob))
+                        limited = self._limit(pairs, settings)
+                        if len(limited) != len(pairs):
+                            self._write_pairs(channel, anchor, limited)
                 self.context_version += 1
         self.settings = settings
         if changed:
@@ -220,19 +252,106 @@ class Store:
         with self.db:
             self.db.execute("REPLACE INTO runtime VALUES(1,?)", (int(enabled),))
 
+    def note_contact(self, sender):
+        name = " ".join(sender.get(k, "") for k in ("first_name", "last_name")).strip()
+        if sender.get("username"):
+            name += " @" + sender["username"]
+        label = self.cipher.encrypt(name.strip()[:200].encode())
+        with self.db:
+            self.db.execute("""INSERT INTO secretary_contacts(uid,label,updated) VALUES(?,?,?)
+                ON CONFLICT(uid) DO UPDATE SET label=excluded.label,updated=excluded.updated""",
+                (str(sender["id"]), label, time.time_ns()))
+            # Never evict configured profiles.
+            self.db.execute("""DELETE FROM secretary_contacts WHERE uid IN
+                (SELECT uid FROM secretary_contacts WHERE prompt IS NULL ORDER BY updated DESC LIMIT -1 OFFSET 200)""")
+
+    def contacts(self):
+        return [{"uid": r["uid"], "name": self.cipher.decrypt(r["label"]).decode(),
+                 "prompt": self.cipher.decrypt(r["prompt"]).decode() if r["prompt"] else ""}
+                for r in self.db.execute("SELECT * FROM secretary_contacts ORDER BY updated DESC")]
+
+    def contact_prompt(self, uid):
+        row = self.db.execute("SELECT prompt FROM secretary_contacts WHERE uid=?", (uid,)).fetchone()
+        if row:
+            return self.cipher.decrypt(row[0]).decode() if row[0] else ""
+
+    def set_contact(self, uid, prompt, previous):
+        if not self.settings.owner or previous != self.contact_prompt(uid):
+            return False
+        if prompt != previous:
+            with self.db:
+                value = self.cipher.encrypt(prompt.encode()) if prompt else None
+                self.db.execute("UPDATE secretary_contacts SET prompt=? WHERE uid=?", (value, uid))
+                self._clear_context(f"business:{self.settings.owner}:{uid}")
+            self.context_version += 1
+        return True
+
+    def instruction_for(self, channel):
+        prefix = f"business:{self.settings.owner}:"
+        if self.settings.owner and channel.startswith(prefix):
+            return self.contact_prompt(channel[len(prefix):]) or self.settings.secretary_prompt
+        return self.settings.instruction_for(channel)
+
+    @staticmethod
+    def _limit(pairs, cfg):
+        remaining = cfg.context_chars
+        keep = []
+        for question, answer in reversed(pairs):
+            remaining -= len(question) + len(answer)
+            if remaining < 0 or len(keep) >= cfg.context:
+                break
+            keep.append([question, answer])
+        return keep[::-1]
+
+    def _expire(self, cfg):
+        now = int(time.time())
+        for kind in ("group", "business", "private"):
+            hours = getattr(cfg, kind + "_hours")
+            if hours:
+                cutoff = now - hours * 3600
+                self.db.execute("DELETE FROM context_cache WHERE channel GLOB ? AND updated<=?",
+                                (kind + ":*", cutoff))
+                if kind == "group":
+                    self._quote_cutoff("group:*", cutoff)
+
+    def expire_context(self):
+        with self.db:
+            self._expire(self.settings)
+
+    def channels(self):
+        self.expire_context()
+        return [r[0] for r in self.db.execute(
+            "SELECT channel FROM context_cache GROUP BY channel ORDER BY max(updated) DESC")]
+
     def context(self, channel, anchor):
         if anchor is None or not self.settings.context:
             return []
-        row = self.db.execute("SELECT data FROM context_cache WHERE channel=? AND anchor=?",
+        row = self.db.execute("SELECT data,updated FROM context_cache WHERE channel=? AND anchor=?",
                               (channel, anchor)).fetchone()
-        return json.loads(self.cipher.decrypt(row[0]))[-self.settings.context:] if row else []
+        if not row:
+            return []
+        hours = getattr(self.settings, channel.partition(":")[0] + "_hours", 0)
+        if hours and row["updated"] <= time.time() - hours * 3600:
+            self.expire_context()
+            return []
+        return self._limit(json.loads(self.cipher.decrypt(row["data"])), self.settings)
+
+    def _write_pairs(self, channel, anchor, pairs, *, updated=None):
+        if not pairs:
+            self.db.execute("DELETE FROM context_cache WHERE channel=? AND anchor=?", (channel, anchor))
+            return
+        data = self.cipher.encrypt(json.dumps(pairs, ensure_ascii=False).encode())
+        if updated is None:
+            self.db.execute("UPDATE context_cache SET data=? WHERE channel=? AND anchor=?", (data, channel, anchor))
+        else:
+            self.db.execute("REPLACE INTO context_cache(channel,anchor,data,updated) VALUES(?,?,?,?)",
+                            (channel, anchor, data, updated))
 
     def remember(self, channel, anchor, pairs):
         if not pairs or not self.settings.context:
             return
-        data = self.cipher.encrypt(json.dumps(pairs[-self.settings.context:], ensure_ascii=False).encode())
         with self.db:
-            self.db.execute("REPLACE INTO context_cache VALUES(?,?,?)", (channel, anchor, data))
+            self._write_pairs(channel, anchor, self._limit(pairs, self.settings), updated=int(time.time()))
             # Private chats have one rolling snapshot. Group replies are immutable branches.
             if anchor:
                 self.db.execute("""DELETE FROM context_cache WHERE anchor<>0 AND rowid <= (
@@ -241,21 +360,30 @@ class Store:
 
     def allow_quote(self, channel, sent_at):
         # Telegram includes the original text even after we discard a branch.
+        if self.settings.group_hours and sent_at <= time.time() - self.settings.group_hours * 3600:
+            return False
         cutoff = self.db.execute(
-            "SELECT max(cleared_at) FROM context_resets WHERE channel IN ('*',?)",
+            "SELECT max(cleared_at) FROM context_resets WHERE channel IN ('*','group:*',?)",
             (channel,)).fetchone()[0]
         return cutoff is None or sent_at > cutoff
+
+    def _quote_cutoff(self, scope, cutoff):
+        self.db.execute("""INSERT INTO context_resets VALUES (?,?) ON CONFLICT(channel)
+            DO UPDATE SET cleared_at=max(cleared_at,excluded.cleared_at)""", (scope, cutoff))
 
     def _clear_context(self, channel):
         # Reset both the local cache and Telegram's fallback quotes in the caller's transaction.
         if channel is None:
             self.db.execute("DELETE FROM context_cache")
             self.db.execute("DELETE FROM context_resets")
+        elif channel in ("private", "business", "group"):
+            self.db.execute("DELETE FROM context_cache WHERE channel GLOB ?", (channel + ":*",))
+            if channel == "group":
+                self._quote_cutoff("group:*", int(time.time()))
         else:
             self.db.execute("DELETE FROM context_cache WHERE channel=?", (channel,))
         if channel is None or channel.startswith("group:"):
-            self.db.execute("REPLACE INTO context_resets VALUES (?,?)",
-                            (channel or "*", int(time.time())))
+            self._quote_cutoff(channel or "*", int(time.time()))
 
     def forget(self, channel=None):
         with self.db:
@@ -273,6 +401,23 @@ class Store:
             self.db.execute("""INSERT INTO usage(created,tokens,cost,model,provider,
                             prompt,completion,cached,uncached,reasoning) VALUES(?,?,?,?,?,?,?,?,?,?)""",
                             (datetime.now().isoformat(), tokens, cost, cfg.model, cfg.provider, *details))
+
+    def voice_today(self):
+        row = self.db.execute("SELECT seconds FROM voice_usage WHERE day=?", (date.today().isoformat(),)).fetchone()
+        return row[0] if row else 0
+
+    def reserve_voice(self, seconds):
+        day = date.today().isoformat()
+        with self.db:
+            self.db.execute("DELETE FROM voice_usage WHERE day < ?", (day,))
+            self.db.execute("""INSERT INTO voice_usage VALUES(?,?)
+                ON CONFLICT(day) DO UPDATE SET seconds=seconds+excluded.seconds""", (day, seconds))
+        return day
+
+    def adjust_voice(self, day, delta):
+        if delta:
+            with self.db:
+                self.db.execute("UPDATE voice_usage SET seconds=seconds+? WHERE day=?", (delta, day))
 
     def today(self):
         return self.db.execute("""SELECT count(*) AS requests,

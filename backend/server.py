@@ -15,7 +15,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 from backend.auth import SESSION_TTL, Throttled
 
-from backend.storage import Store, Settings, PROMPT_FIELDS, AlertRules
+from backend.storage import Store, Settings, PROMPT_FIELDS, AlertRules, MemoryLimits
 from backend.alerts import AlertEngine, deliver
 from backend.bot import Bot
 from backend.dashboard import Overview, events, docker_snapshot
@@ -67,7 +67,21 @@ class DockerConfirm(BaseModel, extra="forbid"):
     code: str = Field(pattern=r"^[0-9a-f]{10}$")
 
 
-AI_FIELDS = {"provider", "model", "base_url", "protocol", "temperature", "max_tokens",
+class ContactPrompt(BaseModel, extra="forbid"):
+    uid: str = Field(pattern=r"^[1-9][0-9]{0,15}$")
+    prompt: str = Field(max_length=8000)
+    previous: str = Field(max_length=8000)
+
+
+class MemoryUpdate(MemoryLimits):
+    previous: MemoryLimits | None = None
+
+
+class ClearTarget(BaseModel, extra="forbid"):
+    target: str = Field("all", pattern=r"^(all|private|business|group|(private|business):[0-9]{1,16}|group:-?[0-9]{1,16}:[0-9]{1,16})$")
+
+
+AI_FIELDS = {"search_mode", "provider", "model", "base_url", "protocol", "temperature", "max_tokens", "voice_mode", "voice_minutes",
              "context", "limit", "daily_requests", "key"}
 ADMIN_OPTIONS = {"admin_enabled", "admin_sources", "admin_ai", "admin_private"}
 
@@ -107,10 +121,20 @@ def create_app(folder=DATA, transport=None):
             app.state.finance = Finance(store, client)
             app.state.bot.finance = app.state.finance
             app.state.operations = Operations()
+            async def expire_history():
+                while True:
+                    await asyncio.sleep(300)
+                    async with app.state.bot.lock:
+                        store.expire_context()
+
+            cleanup = asyncio.create_task(expire_history())
             balances = asyncio.create_task(app.state.finance.collect())
             try:
                 yield
             finally:
+                cleanup.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cleanup
                 balances.cancel()
                 with suppress(asyncio.CancelledError):
                     await balances
@@ -262,15 +286,16 @@ def create_app(folder=DATA, transport=None):
                 "recentCode": recent_code,
                 "telegramProofRequired": cfg.needs_telegram_proof(recent_code) or (secured and not recent_code),
                 "pairing": bot.pairing.public(store.access.digest(request.state.token)) if bot.pairing else None,
-                "hasKey": bool(cfg.key), "hasToken": bool(cfg.token),
+                "hasKey": bool(cfg.key), "hasToken": bool(cfg.token), "voiceSeconds": store.voice_today(),
                 "status": bot.status, "error": bot.error, "aiError": bot.ai_error,
                 "canConnect": bot.can_connect, "secretaryError": bot.secretary_error,
                 "secretary": bot.secretary.public() if bot.secretary else None,
                 "canJoin": bot.can_join, "canRead": bot.can_read}
 
     @app.get("/api/admin/report")
-    async def preview_report(source: Literal["all", "server", "docker"]):
+    async def preview_report(request: Request, source: Literal["all", "server", "docker"]):
         text, _ = await report(app.state.overview, source)
+        check_session(request)
         return {"text": text}
 
     def check_session(request: Request):
@@ -370,6 +395,11 @@ def create_app(folder=DATA, transport=None):
     async def save(request: Request, section: Literal["telegram", "ai", "persona", "admin"], patch: dict):
         previous = {}
         admin_base = None
+        voice_base = None
+        if section == "ai" and "previousVoice" in patch:
+            voice_base = patch.pop("previousVoice")
+            if not isinstance(voice_base, dict):
+                raise Problem("Проверьте настройки голосовых сообщений.")
         if section == "admin":
             # Full forms in an old browser tab lack a baseline. Don't let them reset permissions.
             if "previousAdmin" in patch or ("previousPrompts" in patch and ADMIN_OPTIONS <= patch.keys()):
@@ -392,6 +422,14 @@ def create_app(folder=DATA, transport=None):
         async with app.state.control, bot.lock:
             check_session(request)
             current = bot.store.settings
+            # The former AI form included the memory limit on every save, even when untouched.
+            if section == "ai" and {"model", "context"} <= patch.keys() and patch["context"] != current.context:
+                raise HTTPException(status_code=409, detail="Настройки памяти изменились. Обновите страницу.")
+            if voice_base is not None and "search_mode" in voice_base:
+                if voice_base.pop("search_mode") != current.search_mode:
+                    raise HTTPException(status_code=409, detail="Настройки поиска изменились. Обновите форму.")
+            if voice_base is not None and voice_base != current.model_dump(include={"voice_mode","voice_minutes"}):
+                raise HTTPException(status_code=409, detail="Настройки голосовых изменились. Обновите форму.")
             if admin_base is not None and admin_base != current.model_dump(include=ADMIN_OPTIONS):
                 raise HTTPException(status_code=409, detail="Настройки администратора изменились. Обновите форму.")
             if any(key in patch and old != getattr(current, key) for key, old in previous.items()):
@@ -423,6 +461,9 @@ def create_app(folder=DATA, transport=None):
                 configure(current, cfg, patch)
                 if not cfg.key and patch != {"key": ""}:
                     raise Problem("Введите API-ключ.")
+                if cfg.provider != "deepseek" or not cfg.key:
+                    cfg.voice_mode = "off"
+                    cfg.search_mode = "owner"
                 bot.ai_error = ""
                 bot.api_failed = None
             bot.store.save(cfg, keep_digest=bot.store.access.digest(request.state.token))
@@ -458,12 +499,64 @@ def create_app(folder=DATA, transport=None):
         app.state.bot.presets.remove(key)
         return {"ok": True}
 
-    @app.post("/api/context/clear")
-    async def clear_context(request: Request):
+    @app.get("/api/contacts")
+    async def contacts(request: Request):
+        check_session(request)
+        return app.state.bot.store.contacts()
+
+    @app.post("/api/contacts")
+    async def contact(request: Request, data: ContactPrompt):
         bot = app.state.bot
         async with bot.lock:
             check_session(request)
-            bot.store.forget()
+            if not bot.store.set_contact(data.uid, data.prompt.strip(), data.previous):
+                raise HTTPException(status_code=409, detail="Контакт или промпт изменился. Обновите список.")
+        return {"ok": True}
+
+    @app.get("/api/context")
+    async def context_list(request: Request):
+        check_session(request)
+        store = app.state.bot.store
+        names = {item["uid"]: item["name"] for item in store.contacts()}
+        result = []
+        for channel in store.channels():
+            kind, _, ident = channel.partition(":")
+            if kind == "business":
+                uid = ident.split(":")[-1]
+                result.append({"target": "business:" + uid, "label": f"Секретарь · {names.get(uid, '')} ({uid})"})
+            elif kind == "group":
+                chat, _, topic = ident.partition(":")
+                label = f"Группа {chat}" + (f" · тема {topic}" if topic and topic != "0" else "")
+                result.append({"target": channel, "label": label})
+            elif kind == "private":
+                label = "Моя личка с ботом" if ident == store.settings.owner else f"Личный чат · {ident}"
+                result.append({"target": channel, "label": label})
+        return result
+
+    @app.post("/api/context/settings")
+    async def memory_settings(request: Request, data: MemoryUpdate):
+        bot = app.state.bot
+        async with bot.lock:
+            check_session(request)
+            current = bot.store.settings
+            changes = data.model_dump(exclude_unset=True, exclude={"previous"})
+            # Old full forms had no baseline. A stale save could permanently trim history.
+            fields = set(MemoryLimits.model_fields)
+            if ((data.previous is None and fields <= changes.keys())
+                    or (data.previous is not None and data.previous.model_dump() != current.model_dump(include=fields))):
+                raise HTTPException(status_code=409, detail="Настройки памяти изменились. Обновите форму.")
+            bot.store.save(apply_settings(current, changes))
+        return {"ok": True}
+
+    @app.post("/api/context/clear")
+    async def clear_context(request: Request, data: ClearTarget | None = None):
+        bot = app.state.bot
+        async with bot.lock:
+            check_session(request)
+            target = data.target if data else "all"
+            if target.startswith("business:"):
+                target = f"business:{bot.store.settings.owner}:{target.split(':')[1]}"
+            bot.store.forget(None if target == "all" else target)
             bot.store.event("Контекст бота очищен")
         return {"ok": True}
 
@@ -475,7 +568,9 @@ def create_app(folder=DATA, transport=None):
         bot = app.state.bot
         current = bot.store.settings
         cfg = configure(current, apply_settings(current, patch), patch)
-        return await models(bot.client, cfg)
+        catalog = await models(bot.client, cfg)
+        check_session(request)
+        return catalog
 
     @app.post("/api/telegram/groups")
     async def groups(request: Request, action: Literal["check", "enable"]):

@@ -8,11 +8,11 @@ import {
   Send,
   CheckCircle,
   ChevronDown,
-  Eraser,
   UserRoundCheck,
   BookOpen,
 } from "lucide-react";
 import { api, Config, State, Notify } from "./api";
+import { ContactSettings, MemorySettings } from "./memory";
 import { PresetDialog } from "./presets";
 import { AdminSettings, ReportPreview } from "./administrator";
 
@@ -50,6 +50,11 @@ function adminOptions(cfg: Config) {
   return { admin_enabled, admin_sources, admin_ai, admin_private };
 }
 
+function voiceOptions(cfg: Config) {
+  const { voice_mode, voice_minutes, search_mode } = cfg;
+  return { voice_mode, voice_minutes, search_mode };
+}
+
 const providers: Record<string, [string, string]> = {
   openrouter: ["OpenRouter", "openrouter/free"],
   openai: ["OpenAI", "gpt-4o-mini"],
@@ -70,6 +75,12 @@ export function Panels({ tab, state, notify, refresh }: Props) {
   const cfg = state.config;
   const [draft, set] = useState(cfg);
   const [adminBase, setAdminBase] = useState(() => adminOptions(cfg));
+  const [voiceBase, setVoiceBase] = useState(() => voiceOptions(cfg));
+  const voiceConflict =
+    tab === "ai" &&
+    (voiceBase.search_mode !== cfg.search_mode ||
+      voiceBase.voice_mode !== cfg.voice_mode ||
+      voiceBase.voice_minutes !== cfg.voice_minutes);
   const adminConflict =
     tab === "admin" &&
     (Object.keys(adminBase) as (keyof typeof adminBase)[]).some(
@@ -159,7 +170,6 @@ export function Panels({ tab, state, notify, refresh }: Props) {
       model,
       temperature,
       max_tokens,
-      context,
       limit,
       daily_requests,
     } = draft;
@@ -172,6 +182,11 @@ export function Panels({ tab, state, notify, refresh }: Props) {
         previousPrompts[key] = edit.base;
       }
     }
+    const voice: ReturnType<typeof voiceOptions> = {
+      search_mode: draft.provider === "deepseek" ? draft.search_mode : "owner",
+      voice_mode: draft.provider === "deepseek" ? draft.voice_mode : "off",
+      voice_minutes: draft.voice_minutes || cfg.voice_minutes,
+    };
     const body = {
       telegram: {
         owner_username,
@@ -182,9 +197,10 @@ export function Panels({ tab, state, notify, refresh }: Props) {
         model,
         temperature,
         max_tokens,
-        context,
         limit,
         daily_requests,
+        ...voice,
+        previousVoice: voiceBase,
       },
       persona: {
         name,
@@ -202,6 +218,7 @@ export function Panels({ tab, state, notify, refresh }: Props) {
     run(async () => {
       await api("settings/" + tab, body[tab]);
       if (tab === "admin") setAdminBase(adminOptions(draft));
+      if (ai) setVoiceBase(voice);
       input("");
       setEdits({});
       notify(
@@ -224,20 +241,12 @@ export function Panels({ tab, state, notify, refresh }: Props) {
       return;
     run(async () => {
       await api("settings/" + tab, tg ? { token: "" } : { key: "" });
+      if (ai) {
+        set((old) => ({ ...old, voice_mode: "off", search_mode: "owner" }));
+        setVoiceBase({ search_mode: "owner", voice_mode: "off", voice_minutes: cfg.voice_minutes });
+      }
       input("");
       notify("Подключение удалено");
-    });
-  }
-  function clearContext() {
-    if (
-      !confirm(
-        "Очистить контекст всех личных чатов и групп? Восстановить память бота будет нельзя. Сообщения в Telegram и настройки сохранятся.",
-      )
-    )
-      return;
-    run(async () => {
-      await api("context/clear", {});
-      notify("Контекст всех чатов очищен.");
     });
   }
   function checkSecretary(enable: boolean) {
@@ -581,6 +590,22 @@ export function Panels({ tab, state, notify, refresh }: Props) {
           {ai && (
             <>
               <h2>Подключение нейросети</h2>
+              {voiceConflict && (
+                <div className="warning" role="alert">
+                  В другом окне изменились настройки голосовых или поиска. Загрузите их
+                  перед сохранением. Остальные поля останутся как есть.
+                  <button
+                    type="button"
+                    className="soft control"
+                    onClick={() => {
+                      setVoiceBase(voiceOptions(cfg));
+                      set((old) => ({ ...old, ...voiceOptions(cfg) }));
+                    }}
+                  >
+                    Обновить настройки
+                  </button>
+                </div>
+              )}
               {state.aiError && <p className="warning">{state.aiError}</p>}
               <label>
                 Провайдер
@@ -593,6 +618,8 @@ export function Panels({ tab, state, notify, refresh }: Props) {
                     set({
                       ...draft,
                       provider,
+                      search_mode: provider === cfg.provider ? cfg.search_mode : "owner",
+                      voice_mode: provider === cfg.provider ? cfg.voice_mode : "off",
                       protocol:
                         provider === cfg.provider ? cfg.protocol : "chat",
                       base_url: provider === cfg.provider ? cfg.base_url : "",
@@ -703,9 +730,85 @@ export function Panels({ tab, state, notify, refresh }: Props) {
                 Все пользователи расходуют ваш баланс. Установите лимит на ключе
                 у провайдера.
               </p>
+              {draft.provider === "deepseek" && (
+                <section className="more">
+                  <h2>Поиск в интернете</h2>
+                  <label>
+                    Кто может использовать /search
+                    <select
+                      value={draft.search_mode}
+                      onChange={(e) =>
+                        set({ ...draft, search_mode: e.target.value as Config["search_mode"] })
+                      }
+                    >
+                      <option value="off">Никто</option>
+                      <option value="owner">Только я в личке с ботом</option>
+                      <option value="groups">Я в личке и все участники групп</option>
+                      <option value="all">Все в личке и группах</option>
+                    </select>
+                  </label>
+                  <small>
+                    Отправьте <code>/search запрос</code> в личке или{" "}
+                    <code>/search@{cfg.username || "имя_бота"} запрос</code> в группе.
+                    DeepSeek Flash получит только запрос. Найденный текст расходует
+                    токены. Секретарь поиск не использует.
+                  </small>
+                </section>
+              )}
+              {draft.provider === "deepseek" && (
+                <section className="more">
+                  <h2>Голосовые сообщения</h2>
+                  <small>
+                    Записи до 2 минут и 8 МиБ отправляются в DeepSeek. Распознавание
+                    оплачивается по длительности, ответ модели — по токенам.
+                    Используется тот же ключ.
+                  </small>
+                  <label>
+                    Где распознавать речь
+                    <select
+                      value={draft.voice_mode}
+                      onChange={(e) =>
+                        set({ ...draft, voice_mode: e.target.value as Config["voice_mode"] })
+                      }
+                    >
+                      <option value="off">Выключено</option>
+                      <option value="owner">Только в моей личке с ботом</option>
+                      <option value="chats">Личные чаты с ботом и группы</option>
+                      <option value="secretary">Только в режиме секретаря</option>
+                      <option value="all">Все чаты, включая секретаря</option>
+                    </select>
+                  </label>
+                  {draft.voice_mode === "off" ? (
+                    <small>
+                      Бот не скачивает запись и бесплатно отвечает «Сейчас я не
+                      отвечаю на голосовые сообщения. Напишите, пожалуйста,
+                      текстом».
+                    </small>
+                  ) : (
+                    <label>
+                      Общий лимит в день, минут
+                      <input
+                        type="number"
+                        min={1}
+                        max={1440}
+                        required
+                        value={draft.voice_minutes || ""}
+                        onChange={(e) =>
+                          set({ ...draft, voice_minutes: +e.target.value })
+                        }
+                      />
+                    </label>
+                  )}
+                  <small>
+                    Учтено сегодня по времени сервера — {Math.floor(state.voiceSeconds / 60)} мин{" "}
+                    {state.voiceSeconds % 60} с. Бот не сохраняет аудио. Расшифровка
+                    попадает в память чата, если она включена.
+                  </small>
+                </section>
+              )}
               <details className="more">
                 <summary>
-                  Лимиты и контекст
+                  Лимиты и температура
                   <ChevronDown />
                 </summary>
                 <div className="grid">
@@ -751,19 +854,6 @@ export function Panels({ tab, state, notify, refresh }: Props) {
                       value={draft.max_tokens || ""}
                       onChange={(e) =>
                         set({ ...draft, max_tokens: +e.target.value })
-                      }
-                    />
-                  </label>
-                  <label>
-                    Пар сообщений в контексте
-                    <input
-                      type="number"
-                      required
-                      min={0}
-                      max={40}
-                      value={draft.context}
-                      onChange={(e) =>
-                        set({ ...draft, context: +e.target.value })
                       }
                     />
                   </label>
@@ -931,7 +1021,7 @@ export function Panels({ tab, state, notify, refresh }: Props) {
               <button
                 className="primary"
                 disabled={
-                  adminConflict || prompts.some(([key]) => hasConflict(key))
+                  voiceConflict || adminConflict || prompts.some(([key]) => hasConflict(key))
                 }
               >
                 {busy ? <LoaderCircle className="spin" /> : <Save />}Сохранить
@@ -961,27 +1051,8 @@ export function Panels({ tab, state, notify, refresh }: Props) {
           }}
         />
       )}
-      {ai && (
-        <section className="card">
-          <h2>
-            <Eraser /> Память бота
-          </h2>
-          <p>
-            Очистка затронет все личные чаты и ветки в группах. Системный промпт
-            и сообщения в Telegram сохранятся.
-          </p>
-          <p>
-            В личке отправьте <code>/clear</code>. В группе только владелец
-            может очистить контекст командой{" "}
-            <code>/clear@{cfg.username || "имя_бота"}</code>.
-          </p>
-          <div className="actions">
-            <button className="soft red" disabled={busy} onClick={clearContext}>
-              Очистить контекст всех чатов
-            </button>
-          </div>
-        </section>
-      )}
+      {ai && <MemorySettings cfg={cfg} notify={notify} refresh={refresh} />}
+      {tab === "persona" && <ContactSettings notify={notify} />}
     </>
   );
 }

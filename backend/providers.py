@@ -19,11 +19,17 @@ class Problem(Exception):
     pass
 
 
+class BadRequest(Problem):
+    """The service explicitly rejected the request before accepting it."""
+
+
 async def call(client, url, *, key=None, auth=None, data=None, timeout=20):
     headers = auth or ({"Authorization": f"Bearer {key}"} if key else {})
     try:
         response = await client.request("POST" if data is not None else "GET", url,
                                         headers=headers, json=data, timeout=timeout)
+        if response.status_code == 400:
+            raise BadRequest("Ошибка сервиса (400).")
         if not response.is_success:
             raise Problem({
                 401: "Проверьте ключ или токен.", 402: "Недостаточно средств на балансе.",
@@ -118,7 +124,43 @@ def deepseek_tokens(usage):
                                    count("reasoning_tokens", usage.get("completion_tokens_details")))
 
 
-async def complete(client, cfg, messages, *, instruction, record):
+def search_answer(message, answer):
+    """Use provider metadata, never fetch a model-supplied URL on this host."""
+    def items(values):
+        if isinstance(values, list):
+            yield from (item for item in values if isinstance(item, dict))
+
+    def sources():
+        for item in items(message.get("annotations")):
+            if item.get("type") == "url_citation":
+                yield item.get("url_citation")
+        for batch in items(message.get("server_tool_calls")):
+            for call in items(batch.get("calls")):
+                if call.get("type") == "deepseek_web_search" and call.get("status") == "completed":
+                    yield from items(call.get("sources"))
+
+    links = []
+    for source in sources():
+        url = source.get("url") if isinstance(source, dict) else None
+        if (not isinstance(url, str) or len(url) > 1024 or url in links
+                or not url.isprintable() or re.search(r'[\s<>\\"]', url)):
+            continue
+        try:
+            parsed = urlsplit(url)
+            if (parsed.scheme not in ("https", "http") or not parsed.hostname
+                    or parsed.username is not None or parsed.port == 0):
+                continue
+        except ValueError:
+            continue
+        links.append(url)
+        if len(links) == 4:
+            break
+    if not links:
+        return "DeepSeek не вернул источники для этого запроса. Попробуйте уточнить вопрос."
+    return answer + "\n\n**Источники**\n" + "\n".join(f"<{url}>" for url in links)
+
+
+async def complete(client, cfg, messages, *, instruction, record, web_search=False):
     base, protocol = connection(cfg)
     auth = credentials(protocol, cfg.key)
     data = {"model": cfg.model}
@@ -135,7 +177,11 @@ async def complete(client, cfg, messages, *, instruction, record):
             data["max_completion_tokens"] = cfg.max_tokens
         else:
             data.update(temperature=cfg.temperature, max_tokens=cfg.max_tokens)
-    result = await call(client, base + path, auth=auth, data=data, timeout=45)
+    if web_search:
+        if cfg.provider != "deepseek":
+            raise Problem("Поиск доступен через DeepSeek.")
+        data.update(thinking={"type": "disabled"}, tools=[{"type": "deepseek_web_search"}])
+    result = await call(client, base + path, auth=auth, data=data, timeout=90 if web_search else 45)
     usage = result.get("usage") or {}
     if cfg.provider == "deepseek":
         # Even an empty answer (e.g. a reasoning limit) can consume tokens.
@@ -152,7 +198,7 @@ async def complete(client, cfg, messages, *, instruction, record):
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError()
         if cfg.provider == "deepseek":
-            return answer.strip()
+            return search_answer(result["choices"][0]["message"], answer.strip()) if web_search else answer.strip()
         tokens = int(usage.get("total_tokens") or
                      int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0))
         cost = float(usage["cost"]) if usage.get("cost") is not None else None
